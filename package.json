@@ -1,0 +1,39 @@
+{
+  "name": "sparkchat",
+  "version": "0.2.0",
+  "private": true,
+  "author": "尹嘉骐",
+  "license": "Apache-2.0",
+  "type": "module",
+  "packageManager": "pnpm@11.25.0",
+  "engines": { "node": ">=22.12" },
+  "scripts": {
+    "dev": "pnpm build && pnpm db:local:migrate && concurrently -k \"wrangler dev --ip 127.0.0.1\" \"vite --host 0.0.0.0\"",
+    "build": "vite build",
+    "db:local:migrate": "wrangler d1 migrations apply DB --local",
+    "deploy": "node scripts/render-wrangler-config.mjs && wrangler d1 migrations apply DB --remote --config .wrangler.generated.jsonc && wrangler deploy --config .wrangler.generated.jsonc",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p tsconfig.worker.json && tsc --noEmit -p tsconfig.client.json"
+  },
+  "dependencies": {
+    "lucide-react": "^0.468.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "react-markdown": "^10.1.0",
+    "rehype-sanitize": "^6.0.0",
+    "remark-gfm": "^4.0.1",
+    "zod": "^4.1.5"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.6.0",
+    "@cloudflare/workers-types": "^5.20261106.1",
+    "@types/react": "^19.1.8",
+    "@types/react-dom": "^19.1.7",
+    "@vitejs/plugin-react": "^6.2.1",
+    "concurrently": "^9.2.0",
+    "typescript": "^5.9.2",
+    "vite": "^8.3.6",
+    "vitest": "^5.1.0",
+    "wrangler": "^4.158.0"
+  }
+}

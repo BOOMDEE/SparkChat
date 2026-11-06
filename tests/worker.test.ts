@@ -1,0 +1,402 @@
+import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { env } from 'cloudflare:workers';
+import schema from '../migrations/0001_init.sql?raw';
+import uploadStateMigration from '../migrations/0002_media_upload_state.sql?raw';
+import workerEntry from '../src/worker.js';
+import type { D1Database, Env, R2Bucket } from '../src/worker/platform.js';
+import { t } from '../src/client/i18n.js';
+
+const origin = 'https://sparkchat.test';
+const runtimeEnv = env as unknown as Env;
+const db = runtimeEnv.DB as unknown as D1Database;
+const worker = { fetch: (request: Request) => workerEntry.fetch(request, runtimeEnv) };
+let registrationSequence = 1;
+let legacyMediaMigrationPreserved = false;
+
+class Client {
+  cookie = '';
+  constructor(private readonly clientEnv: Env = runtimeEnv) {}
+
+  async request(path: string, init: RequestInit = {}): Promise<Response> {
+    const headers = new Headers(init.headers);
+    const method = (init.method || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+      headers.set('Origin', origin);
+      headers.set('X-SparkChat-Request', '1');
+    }
+    if (this.cookie) headers.set('Cookie', this.cookie);
+    const response = await workerEntry.fetch(new Request(new URL(path, origin), { ...init, method, headers }), this.clientEnv);
+    const setCookie = response.headers.get('set-cookie');
+    if (setCookie) this.cookie = setCookie.split(';', 1)[0];
+    return response;
+  }
+
+  get(path: string) {
+    return this.request(path);
+  }
+
+  post(path: string, value?: unknown) {
+    const headers = new Headers();
+    let body: BodyInit | undefined;
+    if (value instanceof FormData) body = value;
+    else if (value !== undefined) {
+      headers.set('Content-Type', 'application/json');
+      body = JSON.stringify(value);
+    }
+    return this.request(path, { method: 'POST', headers, body });
+  }
+
+  patch(path: string, value: unknown) {
+    return this.request(path, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) });
+  }
+
+  delete(path: string) {
+    return this.request(path, { method: 'DELETE' });
+  }
+}
+
+async function register(username: string): Promise<Client> {
+  const client = new Client();
+  const response = await client.post('/api/auth/register', {
+    username,
+    nickname: `Name ${username}`,
+    password: 'correct-horse-battery-staple',
+    sparkCallUsername: `${username}.call`,
+  });
+  expect(response.status).toBe(201);
+  return client;
+}
+
+async function becomeFriends(a: Client, b: Client, username: string) {
+  const sent = await a.post('/api/friend-requests', { username });
+  expect(sent.status).toBe(201);
+  const inbox = await b.get('/api/friend-requests');
+  const incoming = ((await inbox.json()) as { requests: Array<{ id: string; direction: string }> }).requests.find((item) => item.direction === 'incoming');
+  expect(incoming).toBeTruthy();
+  const accepted = await b.post(`/api/friend-requests/${incoming!.id}/accept`);
+  expect(accepted.status).toBe(200);
+}
+
+beforeAll(async () => {
+  const statements = schema.split(/;\s*\n\s*\n/).map((sql) => sql.trim()).filter(Boolean);
+  await db.batch(statements.map((sql) => db.prepare(sql)));
+  const legacyUserId = '00000000000000000000000000000011';
+  const legacyMediaId = '00000000000000000000000000000012';
+  await db.prepare('INSERT INTO users(id,username,nickname,password_hash) VALUES(?,?,?,?)')
+    .bind(legacyUserId, 'legacy_migration_test', 'Legacy', 'not-a-login-hash').run();
+  await db.prepare("INSERT INTO media(id,owner_id,purpose,original_name,mime_type,size_bytes,object_key,status) VALUES(?,?,'attachment','legacy.txt','application/octet-stream',1,'media/legacy-migration','ready')")
+    .bind(legacyMediaId, legacyUserId).run();
+  await db.prepare(uploadStateMigration).run();
+  const migrated = await db.prepare('SELECT upload_state FROM media WHERE id=?').bind(legacyMediaId).first<{ upload_state: string }>();
+  legacyMediaMigrationPreserved = migrated?.upload_state === 'ready';
+  await db.prepare('DELETE FROM media WHERE id=?').bind(legacyMediaId).run();
+  await db.prepare('DELETE FROM users WHERE id=?').bind(legacyUserId).run();
+});
+
+it('applies the forward media migration without losing existing D1 rows', () => {
+  expect(legacyMediaMigrationPreserved).toBe(true);
+});
+
+beforeEach(async () => {
+  const cleanup = [
+    'DELETE FROM rate_limits',
+    'DELETE FROM message_media',
+    'DELETE FROM messages',
+    'DELETE FROM group_invites',
+    'DELETE FROM conversation_members',
+    'DELETE FROM conversations',
+    'DELETE FROM friend_requests',
+    'DELETE FROM blocks',
+    'DELETE FROM sessions',
+    'DELETE FROM media',
+    'DELETE FROM privacy_settings',
+    'DELETE FROM users',
+  ];
+  await db.batch(cleanup.map((sql) => db.prepare(sql)));
+  registrationSequence++;
+});
+
+describe('SparkChat on Cloudflare Workers', () => {
+  it('serves health and safe API errors from the Worker', async () => {
+    const response = await new Client().get('/api/health');
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true });
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    const missing = await new Client().get('/api/not-a-route');
+    expect(missing.status).toBe(401);
+  });
+
+  it('creates PBKDF2-backed accounts and sets an HttpOnly, strict session cookie', async () => {
+    const client = new Client();
+    const response = await client.post('/api/auth/register', {
+      username: 'User_01', nickname: 'A', password: 'correct-horse-battery-staple',
+    });
+    expect(response.status).toBe(201);
+    expect(response.headers.get('set-cookie')).toMatch(/HttpOnly/);
+    expect(response.headers.get('set-cookie')).toMatch(/SameSite=Strict/);
+    expect(response.headers.get('set-cookie')).toMatch(/Secure/);
+    const stored = await db.prepare('SELECT username,password_hash FROM users').first<{ username: string; password_hash: string }>();
+    expect(stored?.username).toBe('user_01');
+    expect(stored?.password_hash).toMatch(/^pbkdf2\$600000\$sha256\$/);
+    expect(stored?.password_hash).not.toContain('correct-horse');
+    const me = await client.get('/api/me');
+    expect(me.status).toBe(200);
+    const invalid = await new Client().post('/api/auth/register', { username: 'ab', nickname: 'X', password: 'short' });
+    expect(invalid.status).toBe(400);
+  });
+
+  it('keeps profile fields independently private and builds only fixed SparkCall links', async () => {
+    const viewer = await register(`viewer${registrationSequence}`);
+    const owner = await register(`owner${registrationSequence}`);
+    const search = await viewer.get(`/api/users?q=owner${registrationSequence}`);
+    const results = (await search.json() as { users: Array<Record<string, unknown>> }).users;
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ nickname: null, avatarUrl: null, sparkCallUrl: null, presence: null });
+    const visible = await owner.patch('/api/me/privacy', { nicknameVisibility: 'all', sparkCallVisibility: 'all' });
+    expect(visible.status).toBe(200);
+    const profileResponse = await viewer.get(`/api/users/owner${registrationSequence}`);
+    const profile = (await profileResponse.json() as { profile: Record<string, unknown> }).profile;
+    expect(profile.nickname).toBe(`Name owner${registrationSequence}`);
+    expect(profile.sparkCallUrl).toBe(`https://call.eg.com/makecall/owner${registrationSequence}.call`);
+    const malicious = await owner.patch('/api/me', { sparkCallUsername: 'other.example/path' });
+    expect(malicious.status).toBe(400);
+  });
+
+  it('shows a profile owner’s friend list only within their friendsVisibility scope', async () => {
+    const aliceName = `alice${registrationSequence}`;
+    const bobName = `bob${registrationSequence}`;
+    const visitorName = `visit${registrationSequence}`;
+    const alice = await register(aliceName);
+    const bob = await register(bobName);
+    const visitor = await register(visitorName);
+    await becomeFriends(alice, bob, bobName);
+    const hiddenResponse = await visitor.get(`/api/users/${aliceName}`);
+    const hiddenProfile = (await hiddenResponse.json() as { profile: Record<string, unknown> }).profile;
+    expect(hiddenProfile).not.toHaveProperty('friends');
+    await alice.patch('/api/me/privacy', { friendsVisibility: 'all' });
+    const visibleResponse = await visitor.get(`/api/users/${aliceName}`);
+    const visibleProfile = (await visibleResponse.json() as { profile: { friends: Array<{ username: string | null }> } }).profile;
+    expect(visibleProfile.friends.map((friend) => friend.username)).toEqual([bobName]);
+  });
+
+  it('enforces the recipient direct-message setting after a conversation exists', async () => {
+    const aliceName = `alice${registrationSequence}`;
+    const bobName = `bob${registrationSequence}`;
+    const alice = await register(aliceName);
+    const bob = await register(bobName);
+    await becomeFriends(alice, bob, bobName);
+    const created = await alice.post('/api/conversations/direct', { username: bobName });
+    const conversationId = (await created.json() as { conversationId: string }).conversationId;
+    const sent = await alice.post(`/api/conversations/${conversationId}/messages`, { body: '**hello**' });
+    expect(sent.status).toBe(201);
+    await bob.patch('/api/me/privacy', { directMessages: 'closed' });
+    const denied = await alice.post(`/api/conversations/${conversationId}/messages`, { body: 'not allowed' });
+    expect(denied.status, await denied.clone().text()).toBe(403);
+    const history = await bob.get(`/api/conversations/${conversationId}/messages`);
+    expect(((await history.json()) as { messages: Array<{ body: string }> }).messages[0].body).toBe('**hello**');
+  });
+
+  it('does not add a group invitee until they explicitly accept', async () => {
+    const ownerName = `owner${registrationSequence}`;
+    const guestName = `guest${registrationSequence}`;
+    const owner = await register(ownerName);
+    const guest = await register(guestName);
+    await becomeFriends(owner, guest, guestName);
+    const created = await owner.post('/api/groups', { title: 'Consent test' });
+    const conversationId = (await created.json() as { conversationId: string }).conversationId;
+    const invited = await owner.post(`/api/groups/${conversationId}/invites`, { usernames: [guestName] });
+    expect(invited.status).toBe(201);
+    const conversations = await guest.get('/api/conversations');
+    expect(((await conversations.json()) as { conversations: unknown[] }).conversations).toHaveLength(0);
+    expect((await guest.get(`/api/conversations/${conversationId}/messages`)).status).toBe(404);
+    const pending = await guest.get('/api/group-invites');
+    expect(pending.status, await pending.clone().text()).toBe(200);
+    const invite = ((await pending.json()) as { invites: Array<{ id: string; title: string }> }).invites[0];
+    expect(invite.title).toBe('Consent test');
+    const accepted = await guest.post(`/api/group-invites/${invite.id}/accept`);
+    expect(accepted.status).toBe(200);
+    expect((await guest.get('/api/conversations').then((r) => r.json()) as { conversations: unknown[] }).conversations).toHaveLength(1);
+  });
+
+  it('handles concurrent duplicate group invitations without reporting unrelated pending rows', async () => {
+    const ownerName = `parallelowner${registrationSequence}`;
+    const guestName = `parallelguest${registrationSequence}`;
+    const owner = await register(ownerName);
+    const guest = await register(guestName);
+    await becomeFriends(owner, guest, guestName);
+    const group = await owner.post('/api/groups', { title: 'Concurrent invite test' });
+    const conversationId = (await group.json() as { conversationId: string }).conversationId;
+    const responses = await Promise.all([
+      owner.post(`/api/groups/${conversationId}/invites`, { usernames: [guestName] }),
+      owner.post(`/api/groups/${conversationId}/invites`, { usernames: [guestName] }),
+    ]);
+    expect(responses.map((response) => response.status)).toEqual([201, 201]);
+    for (const response of responses) expect((await response.json() as { invited: string[] }).invited).toEqual([guestName]);
+    const inviteCount = await db.prepare('SELECT COUNT(*) AS count FROM group_invites WHERE conversation_id=?').bind(conversationId).first<{ count: number }>();
+    const memberCount = await db.prepare("SELECT COUNT(*) AS count FROM conversation_members WHERE conversation_id=? AND status IN ('active','invited')").bind(conversationId).first<{ count: number }>();
+    expect(inviteCount?.count).toBe(1);
+    expect(memberCount?.count).toBe(2);
+  });
+
+  it('makes blocking take priority and removes the friendship and pending group invite', async () => {
+    const aliceName = `alice${registrationSequence}`;
+    const bobName = `bob${registrationSequence}`;
+    const alice = await register(aliceName);
+    const bob = await register(bobName);
+    await becomeFriends(alice, bob, bobName);
+    const group = await bob.post('/api/groups', { title: 'Pending invite cleanup' });
+    const groupId = (await group.json() as { conversationId: string }).conversationId;
+    expect((await bob.post(`/api/groups/${groupId}/invites`, { usernames: [aliceName] })).status).toBe(201);
+    const direct = await alice.post('/api/conversations/direct', { username: bobName });
+    const directId = (await direct.json() as { conversationId: string }).conversationId;
+    expect((await alice.post(`/api/conversations/${directId}/block`)).status).toBe(201);
+    expect(((await alice.get('/api/friends').then((r) => r.json())) as { friends: unknown[] }).friends).toHaveLength(0);
+    expect(((await alice.get('/api/group-invites').then((r) => r.json())) as { invites: unknown[] }).invites).toHaveLength(0);
+    const inviteStatus = await db.prepare('SELECT status FROM group_invites WHERE conversation_id=?').bind(groupId).first<{ status: string }>();
+    expect(inviteStatus?.status).toBe('cancelled');
+    expect((await bob.post('/api/friend-requests', { username: aliceName })).status).toBe(403);
+    expect((await bob.get(`/api/conversations/${directId}/messages`)).status).toBe(404);
+  });
+
+  it('keeps R2 files private until a message references them', async () => {
+    const senderName = `sender${registrationSequence}`;
+    const recipientName = `recv${registrationSequence}`;
+    const sender = await register(senderName);
+    const recipient = await register(recipientName);
+    await becomeFriends(sender, recipient, recipientName);
+    const direct = await sender.post('/api/conversations/direct', { username: recipientName });
+    const conversationId = (await direct.json() as { conversationId: string }).conversationId;
+    const form = new FormData();
+    form.set('purpose', 'attachment');
+    form.set('file', new File(['private notes'], 'notes.txt', { type: 'text/plain' }));
+    const upload = await sender.post('/api/media', form);
+    expect(upload.status, await upload.clone().text()).toBe(201);
+    const media = await upload.json() as { url: string; mediaId: string };
+    expect(media.url).toContain('?name=notes.txt');
+    expect((await recipient.get(media.url)).status).toBe(404);
+    const sent = await sender.post(`/api/conversations/${conversationId}/messages`, { body: `See file<${media.url}>` });
+    expect(sent.status).toBe(201);
+    const download = await recipient.get(media.url);
+    expect(download.status).toBe(200);
+    expect(download.headers.get('content-type')).toContain('application/octet-stream');
+    expect(download.headers.get('content-disposition')).toContain('attachment');
+    expect(new TextDecoder().decode(await download.arrayBuffer())).toBe('private notes');
+    expect((await sender.delete(`/api/media/${media.mediaId}`)).status).toBe(409);
+    const owner = await db.prepare('SELECT object_key FROM media WHERE id=?').bind(media.mediaId).first<{ object_key: string }>();
+    expect(owner?.object_key).toMatch(/^media\/[a-f0-9]{32}$/);
+  });
+
+  it('caps streamed multipart bodies even when Content-Length is missing', async () => {
+    const owner = await register(`stream${registrationSequence}`);
+    const maxBodyBytes = 20 * 1024 * 1024 + 64 * 1024;
+    let sent = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const size = Math.min(1024 * 1024, maxBodyBytes + 1 - sent);
+        sent += size;
+        controller.enqueue(new Uint8Array(size));
+        if (sent > maxBodyBytes) controller.close();
+      },
+    });
+    const response = await owner.request('/api/media', {
+      method: 'POST',
+      headers: { 'Content-Type': 'multipart/form-data; boundary=large' },
+      body,
+      duplex: 'half',
+    } as RequestInit);
+    expect(response.status, await response.text()).toBe(413);
+  });
+
+  it('caps streamed JSON bodies before buffering oversized writes', async () => {
+    const owner = await register(`jsonstream${registrationSequence}`);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(256 * 1024 + 1));
+        controller.close();
+      },
+    });
+    const response = await owner.request('/api/me', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: stream,
+      duplex: 'half',
+    } as RequestInit);
+    expect(response.status, await response.text()).toBe(413);
+  });
+
+  it('rejects cross-origin writes and missing CSRF marker', async () => {
+    const request = new Request(`${origin}/api/auth/register`, {
+      method: 'POST',
+      headers: { Origin: 'https://attacker.example', 'X-SparkChat-Request': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: `evil${registrationSequence}`, nickname: 'E', password: 'correct-horse-battery-staple' }),
+    });
+    expect((await worker.fetch(request)).status).toBe(403);
+    const noHeader = new Request(`${origin}/api/auth/register`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: `evil${registrationSequence}`, nickname: 'E', password: 'correct-horse-battery-staple' }),
+    });
+    expect((await worker.fetch(noHeader)).status).toBe(403);
+  });
+
+  it('allows an owner to retry deletion of a media object already marked deleting', async () => {
+    const owner = await register(`retry${registrationSequence}`);
+    const form = new FormData();
+    form.set('purpose', 'attachment');
+    form.set('file', new File(['temporary'], 'temp.txt', { type: 'text/plain' }));
+    const upload = await owner.post('/api/media', form);
+    expect(upload.status, await upload.clone().text()).toBe(201);
+    const media = await upload.json() as { mediaId: string };
+    await db.prepare("UPDATE media SET status='deleting' WHERE id=?").bind(media.mediaId).run();
+    const retried = await owner.delete(`/api/media/${media.mediaId}`);
+    expect(retried.status).toBe(204);
+    expect(await db.prepare('SELECT id FROM media WHERE id=?').bind(media.mediaId).first()).toBeNull();
+  });
+
+  it('keeps upload reservations recoverable without racing an active upload', async () => {
+    const owner = await register(`uploadretry${registrationSequence}`);
+    const form = new FormData();
+    form.set('purpose', 'attachment');
+    form.set('file', new File(['recoverable'], 'recoverable.txt', { type: 'text/plain' }));
+    const upload = await owner.post('/api/media', form);
+    expect(upload.status, await upload.clone().text()).toBe(201);
+    const media = await upload.json() as { mediaId: string };
+    await db.prepare("UPDATE media SET status='deleting',upload_state='uploading' WHERE id=?").bind(media.mediaId).run();
+    expect((await owner.delete(`/api/media/${media.mediaId}`)).status).toBe(409);
+    await db.prepare("UPDATE media SET created_at='2000-01-01T00:00:00.000Z' WHERE id=?").bind(media.mediaId).run();
+    const retried = await owner.delete(`/api/media/${media.mediaId}`);
+    expect(retried.status, await retried.clone().text()).toBe(204);
+    expect(await db.prepare('SELECT id FROM media WHERE id=?').bind(media.mediaId).first()).toBeNull();
+  });
+
+  it('keeps a retryable D1 record when both the R2 upload and cleanup fail', async () => {
+    const owner = await register(`r2fail${registrationSequence}`);
+    const mediaId = 'abcdef0123456789abcdef0123456789';
+    const failingMedia: R2Bucket = {
+      put: async () => { throw new Error('simulated R2 upload failure'); },
+      get: (key) => runtimeEnv.MEDIA.get(key),
+      delete: async () => { throw new Error('simulated R2 cleanup failure'); },
+    };
+    const failingEnv: Env = { DB: runtimeEnv.DB, MEDIA: failingMedia, ASSETS: runtimeEnv.ASSETS };
+    const failingClient = new Client(failingEnv);
+    failingClient.cookie = owner.cookie;
+    const form = new FormData();
+    form.set('purpose', 'attachment');
+    form.set('file', new File(['failed upload'], 'failed.txt', { type: 'text/plain' }));
+    form.set('mediaId', mediaId);
+    const upload = await failingClient.post('/api/media', form);
+    expect(upload.status).toBe(500);
+    const failedRow = await db.prepare('SELECT status,upload_state FROM media WHERE id=?').bind(mediaId).first<{ status: string; upload_state: string }>();
+    expect(failedRow).toEqual({ status: 'deleting', upload_state: 'ready' });
+    const retryClient = new Client(runtimeEnv);
+    retryClient.cookie = owner.cookie;
+    expect((await retryClient.delete(`/api/media/${mediaId}`)).status).toBe(204);
+    expect(await db.prepare('SELECT id FROM media WHERE id=?').bind(mediaId).first()).toBeNull();
+  });
+
+  it('keeps Chinese and English interface strings available', () => {
+    expect(t('brand', 'zh-CN')).toBe('SparkChat');
+    expect(t('directInfo', 'en-US')).toContain('Friendships apply only on this server');
+    expect(t('directInfo', 'zh-CN')).toContain('仅属于当前服务器');
+  });
+});
