@@ -11,6 +11,7 @@
 - 默认隐私：ID 在本服务器可搜索、ID 字段对全服可见；昵称、头像、SparkCall 用户名、在线状态和好友列表仅本人可见；私信仅好友，好友请求允许本服用户，群邀请仅好友。ID 显示和搜索开关相互独立。
 - 资料字段分别使用 `all` / `friends` / `self` 可见范围；私信、好友请求、群组邀请分别控制。屏蔽优先，阻止私信/新请求/邀请，解除好友并取消双方待处理请求/邀请；解除屏蔽不恢复好友。
 - 群组邀请不等于成员资格。用户必须明确接受后才可读取群聊；拒绝不能静默加入。每群最多 50 个活跃成员与待处理邀请合计；屏蔽双方的群消息相互隐藏。
+- 群成员列表只能返回当前已加入成员，并按资料隐私与屏蔽规则过滤；只有群主可移除普通成员，普通成员可退出且退出/移除后立即失去群消息访问权。群主不能自行退出，除非先实现明确的所有权转移。
 - 简体中文为默认语言，英文可切换；文案放在 `src/client/i18n.ts`。日期使用 `Intl.DateTimeFormat`；缺失英文键安全回退到中文。新增 UI 文案不得硬编码在组件里。
 - 消息使用安全 Markdown/GFM；不启用原始 HTML。`file<...>` 是有限消息引用语法，不是任意 URL 抓取：本地路径为 `/api/media/<32 位十六进制 ID>`，可附加 `?name=<URL 编码文件名>` 作为不参与授权的展示标签；远程只接受安全 HTTP(S) 链接，服务器不抓取、预览或代理。文件字节存于 R2，D1 保存元数据和消息引用关系；接收者需登录并属于引用文件的对话。
 - 当前聊天通过短轮询更新，接口返回最近 100 条；没有端到端加密、多节点高可用、推送、管理员例外或自动孤立文件清理。自托管运营者可访问 D1、消息和 R2 文件；不得宣称端到端加密或绝对安全。
@@ -22,7 +23,7 @@
 - D1 schema 由 `migrations/*.sql` 管理。新增/修改表结构时添加向前迁移，不编辑已应用到任何真实环境的迁移；开发环境用 `pnpm db:local:migrate`。切勿把 D1 数据库 ID 或生产数据写进代码/测试。
 - 媒体对象只能存入私有 R2 binding `MEDIA`，不得配置公开桶域名或允许匿名下载。D1 保存随机对象键；上传先将 D1 新列 `upload_state` 设为 `uploading` reservation，再写 R2；multipart 在解析前按流限制到 20 MiB + 64 KiB。前端以预生成媒体 ID 重试清理，未完成 reservation 满 15 分钟后才可清理；R2 删除失败时 D1 保留 `deleting` 记录。下载逐次验证登录状态、资料可见性、群/私聊成员资格和消息引用。
 - Static Assets 的 `run_worker_first` 必须涵盖 `/api` 和 `/api/*`，未命中 API 不得 SPA 回退。更新 `wrangler.jsonc` 或 config renderer 时要同时验证本地 Wrangler 与 Actions 所用配置。
-- `.github/workflows/deploy.yml` 在 PR 上只执行冻结依赖安装、类型检查、Workers runtime 测试、生产构建和 Wrangler JSONC 校验；推送到 `main` 或从 `main` 手动触发时，先应用远程 D1 migrations，再部署 Worker。第三方 Actions 固定到完整 commit SHA。Action 使用 Cloudflare API token/account ID 和 D1 ID secrets/variables。当前 Action 文件不等于真实 Cloudflare 资源或 GitHub 凭据已配置，更不表示已经公网部署。
+- `.github/workflows/test.yml` 在 PR、`main` 推送和手动验证时执行冻结依赖安装、`pnpm quality`、Wrangler JSONC 校验和 dry-run；`.github/workflows/preview.yml` 为 PR 上传 7 天构建产物。`.github/workflows/deploy.yml` 仅允许维护者从 `main` 手动触发，预检 Cloudflare 凭据与 D1 ID 后先应用远程 migration，再部署 Worker；推送 `main` 不会自动发布。第三方 Actions 固定到完整 commit SHA。当前 Action 文件不等于真实 Cloudflare 资源或 GitHub 凭据已配置，更不表示已经公网部署。
 
 ## 开发方式
 
@@ -36,7 +37,7 @@
 ## 隐私与安全
 
 - 密码在 Worker 中用 Web Crypto PBKDF2-HMAC-SHA-256、600,000 次迭代、16 字节随机盐和 64 字节派生密钥处理；明文不得进入 D1、日志或响应。会话令牌 32 字节随机，D1 仅存 SHA-256 摘要；Cookie 为 HttpOnly/SameSite Strict，HTTPS 下加 Secure。
-- 所有写 API 要求同源 `Origin` 和 `X-SparkChat-Request` 标记。使用参数化 D1 SQL、输入/请求体长度验证、同源检查、安全响应头和 D1 限流；JSON body 读取上限为 256 KiB，multipart 上传在任何解析/缓存之前按实际字节流计数。错误信息不得泄露密码、令牌、消息或内部配置。
+- 所有写 API 要求同源 `Origin` 和 `X-SparkChat-Request` 标记。使用参数化 D1 SQL、输入/请求体长度验证、同源检查、安全响应头、`Cache-Control: no-store` 和 D1 限流；JSON body 读取上限为 256 KiB，multipart 上传在任何解析/缓存之前按实际字节流计数。错误信息不得泄露密码、令牌、消息或内部配置。
 - 默认把账号 ID、个人资料、消息、文件名、R2 对象键、元数据和备份视为敏感信息。文件对象随机命名；媒体下载必须检查会话成员和消息引用授权。不得使用公开 R2 URL。
 - 头像只允许经文件头校验的 PNG/JPEG/GIF/WebP。上传原图字节可能保留 EXIF 等元数据，UI 与文档须保持这一说明。
 - Apache-2.0，署名尹嘉骐。不得将真实密钥、用户记录、个人资料或生产数据写入代码、测试输出、提交和示例。
@@ -48,9 +49,11 @@
 
 ```bash
 pnpm install --frozen-lockfile
+pnpm lint
 pnpm typecheck
 pnpm test
 pnpm build
+pnpm quality
 pnpm exec wrangler deploy --dry-run
 ```
 
@@ -59,4 +62,5 @@ pnpm exec wrangler deploy --dry-run
 - 安全敏感逻辑、隐私边界、API 权限、并发/限流、Markdown/文件引用、D1 migration、i18n 回退应有针对性正常、边界、恶意和失败测试；媒体测试需覆盖流式请求上限、R2/D1 双重失败重试以及并发重复群邀请。
 - 不得为通过测试而放宽生产验证；测试不得依赖生产凭据。
 - 交付前检查格式/类型/测试/构建、`git diff --check`（若存在 Git 元数据）、锁文件和打包产物，并扫描 `.env`、D1 数据、`.wrangler` 本地状态、R2 文件及构建输出是否误入版本控制/发布包。
+- 所有 Git 提交标题使用英文 Conventional Commit 格式：`type(scope): concise summary`（scope 可省略），例如 `feat: add group member controls`、`fix(worker): hide blocked group previews`。类型应准确表达变更；不要使用模糊或与实际改动不符的提交标题。
 - 如构建或测试未通过，明确报告并修复；不得声称通过未实际运行的检查。

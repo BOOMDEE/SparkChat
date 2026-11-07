@@ -2,7 +2,7 @@ export class ApiFailure extends Error {
   constructor(public code: string, public status: number) { super(code); }
 }
 
-type ApiOptions = { method?: string; body?: unknown; form?: FormData };
+type ApiOptions = { method?: string; body?: unknown; form?: FormData; signal?: AbortSignal };
 
 export async function api<T>(url: string, options: ApiOptions = {}): Promise<T> {
   const method = options.method || 'GET';
@@ -13,7 +13,7 @@ export async function api<T>(url: string, options: ApiOptions = {}): Promise<T> 
   else if (options.body !== undefined) { headers.set('Content-Type', 'application/json'); body = JSON.stringify(options.body); }
   let response: Response;
   try {
-    response = await fetch(url, { method, headers, body, credentials: 'same-origin' });
+    response = await fetch(url, { method, headers, body, credentials: 'same-origin', signal: options.signal });
   } catch {
     throw new ApiFailure('NETWORK_ERROR', 0);
   }

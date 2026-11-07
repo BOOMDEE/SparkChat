@@ -17,7 +17,7 @@ Cloudflare 账户拥有者和有权限的仓库维护者可能访问 D1 中的�
 ## 已知安全措施与限制
 
 - 密码在 Cloudflare Worker 中使用 Web Crypto PBKDF2-HMAC-SHA-256（600,000 次迭代、16 字节随机盐、64 字节派生密钥）；明文不写入 D1 或响应。会话令牌为随机值，D1 仅保存 SHA-256 摘要；Cookie 为 HttpOnly、SameSite=Strict，HTTPS 请求下带 Secure。
-- 写 API 要求同源 `Origin` 和 `X-SparkChat-Request` 标记；使用参数化 D1 查询、输入和请求体长度限制、安全响应头及 D1 速率限制。JSON body 读取上限为 256 KiB；multipart 上传在解析前按实际字节流计数，限制为 20 MiB + 64 KiB。权限由 Worker API 检查，而非只依赖前端按钮。
+- 写 API 要求同源 `Origin` 和 `X-SparkChat-Request` 标记；使用参数化 D1 查询、输入和请求体长度限制、安全响应头、`Cache-Control: no-store` 及 D1 速率限制。JSON body 读取上限为 256 KiB；multipart 上传在解析前按实际字节流计数，限制为 20 MiB + 64 KiB。权限由 Worker API 检查，而非只依赖前端按钮。
 - R2 bucket 设计为私有，不使用匿名公开 URL。文件下载需登录并验证头像可见性，或验证消息引用、会话成员资格及屏蔽状态。上传先在 D1 新列 `upload_state` 保存 `uploading` reservation，再写 R2；客户端对失败清理保留随机媒体 ID 并重试。超过 15 分钟的失败 reservation 可由所有者清理；R2 删除失败时保留 D1 `deleting` 状态让所有者重试。
 - Markdown 不启用原始 HTML并经前端 sanitize；不从服务器访问用户提供的外部 URL。头像仅接受 PNG/JPEG/GIF/WebP 文件签名；附件以 `application/octet-stream` 下载，避免作为网页内容内联执行。
 - D1 资源 schema 通过 migration 管理；Cloudflare 账户、Worker 发布权限、D1 migration 和 GitHub Actions secrets 都在运营者信任边界中。不要在日志、提交、构建产物或公开 workflow 输出中暴露 token、个人数据或生产数据库信息。
@@ -43,7 +43,7 @@ Once a private channel is available, include affected components/versions, repro
 
 Passwords use Workers Web Crypto PBKDF2-HMAC-SHA-256 (600,000 iterations, a 16-byte random salt, and a 64-byte derived key); plaintext is not stored in D1 or returned. Session tokens are random and D1 stores only SHA-256 digests. Cookies are HttpOnly and SameSite=Strict, with Secure on HTTPS.
 
-Write APIs require a same-origin `Origin` and `X-SparkChat-Request` marker. The Worker uses parameterized D1 queries, input/request-body limits, security headers, and D1-backed rate limits. JSON bodies are capped at 256 KiB while being read; multipart bodies are byte-counted while streaming and capped at 20 MiB plus 64 KiB before parsing. Authorization is enforced by API handlers, not just by frontend visibility.
+Write APIs require a same-origin `Origin` and `X-SparkChat-Request` marker. The Worker uses parameterized D1 queries, input/request-body limits, security headers, `Cache-Control: no-store`, and D1-backed rate limits. JSON bodies are capped at 256 KiB while being read; multipart bodies are byte-counted while streaming and capped at 20 MiB plus 64 KiB before parsing. Authorization is enforced by API handlers, not just by frontend visibility.
 
 The R2 bucket is private and has no anonymous public URL. Uploads reserve D1 `upload_state='uploading'` before writing to R2; the client retains the random media ID and retries failed cleanup. An incomplete reservation can be cleared by its owner after 15 minutes. Downloads require sign-in and enforce avatar visibility or message-reference, conversation-membership, and block checks. If R2 deletion fails, D1 keeps a `deleting` state so the owner can retry through the same endpoint. Markdown does not enable raw HTML and is sanitized in the client; user-provided external URLs are not fetched by the server. Avatars are limited to PNG/JPEG/GIF/WebP signatures, and attachments use `application/octet-stream` downloads.
 

@@ -121,6 +121,7 @@ function security(response: Response) {
   headers.set('x-content-type-options', 'nosniff');
   headers.set('referrer-policy', 'no-referrer');
   headers.set('x-frame-options', 'DENY');
+  headers.set('cache-control', 'no-store');
   if (!headers.has('content-security-policy')) headers.set('content-security-policy', "default-src 'none'; frame-ancestors 'none'");
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
@@ -133,7 +134,7 @@ export async function handleApi(request:Request, env:Env):Promise<Response>{
   if(path==='/api/health'&&method==='GET')return security(reply({ok:true}));
   if(path==='/api/auth/me'&&method==='GET')return security(reply({user:ctx.userId?await selfUser(ctx):null}));
   if(path==='/api/auth/session'&&method==='DELETE'){if(ctx.userId){const t=readCookie(request,COOKIE);if(t)await run(env.DB,'DELETE FROM sessions WHERE token_hash=?',await hashToken(t));}return security(empty(204,{'set-cookie':clearSessionCookie(url)}));}
-  if(path==='/api/auth/register'&&method==='POST'){await limit(ctx,`register:${request.headers.get('CF-Connecting-IP')||'unknown'}`,5,600);const b=parse(registerSchema,await body(ctx));const username=normalizeUsername(b.username);if(!validateUsername(username)||!validateSparkCallUsername(b.sparkCallUsername))err(400,'INVALID_INPUT');if(await first(env.DB,'SELECT 1 FROM users WHERE username=? COLLATE NOCASE',username))err(409,'USERNAME_TAKEN');const id=newId(),token=newSessionToken(),t=now(),hash=await hashPassword(b.password),th=await hashToken(token),exp=new Date(Date.now()+604800000).toISOString();const rs=await env.DB.batch([statement(env.DB,'INSERT INTO users(id,username,nickname,password_hash,sparkcall_username) VALUES(?,?,?,?,?)',id,username,b.nickname,hash,b.sparkCallUsername||null),statement(env.DB,'INSERT INTO privacy_settings(user_id) VALUES(?)',id),statement(env.DB,'INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)',th,id,exp)]);if(rs.some(x=>x.success===false))err(500,'INTERNAL_ERROR');return security(reply({user:await selfUser({...ctx,userId:id})},201,{'set-cookie':setSessionCookie(token,url)}));}
+  if(path==='/api/auth/register'&&method==='POST'){await limit(ctx,`register:${request.headers.get('CF-Connecting-IP')||'unknown'}`,5,600);const b=parse(registerSchema,await body(ctx));const username=normalizeUsername(b.username);if(!validateUsername(username)||!validateSparkCallUsername(b.sparkCallUsername))err(400,'INVALID_INPUT');if(await first(env.DB,'SELECT 1 FROM users WHERE username=? COLLATE NOCASE',username))err(409,'USERNAME_TAKEN');const id=newId(),token=newSessionToken(),hash=await hashPassword(b.password),th=await hashToken(token),exp=new Date(Date.now()+604800000).toISOString();const rs=await env.DB.batch([statement(env.DB,'INSERT INTO users(id,username,nickname,password_hash,sparkcall_username) VALUES(?,?,?,?,?)',id,username,b.nickname,hash,b.sparkCallUsername||null),statement(env.DB,'INSERT INTO privacy_settings(user_id) VALUES(?)',id),statement(env.DB,'INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)',th,id,exp)]);if(rs.some(x=>x.success===false))err(500,'INTERNAL_ERROR');return security(reply({user:await selfUser({...ctx,userId:id})},201,{'set-cookie':setSessionCookie(token,url)}));}
   if(path==='/api/auth/login'&&method==='POST'){await limit(ctx,`login:${request.headers.get('CF-Connecting-IP')||'unknown'}`,10,600);const b=parse(z.object({username:z.string().min(1).max(64),password:z.string().min(1).max(128)}).strict(),await body(ctx));const u=await resolve(ctx,b.username);if(!await verifyPassword(b.password,u?.password_hash||''))err(401,'INVALID_CREDENTIALS');const token=newSessionToken(),th=await hashToken(token),exp=new Date(Date.now()+604800000).toISOString();await run(env.DB,'INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)',th,u!.id,exp);return security(reply({user:await selfUser({...ctx,userId:u!.id})},200,{'set-cookie':setSessionCookie(token,url)}));}
   if(!ctx.userId)err(401,'AUTH_REQUIRED');
   if(path==='/api/me'&&method==='GET')return security(reply({user:await selfUser(ctx)}));
@@ -179,7 +180,22 @@ export async function handleApi(request:Request, env:Env):Promise<Response>{
   if(path==='/api/blocks'&&method==='GET'){const rows=await all<any>(env.DB,'SELECT u.username,u.nickname,b.created_at FROM blocks b JOIN users u ON u.id=b.blocked_id WHERE b.blocker_id=? ORDER BY b.created_at DESC',ctx.userId);return security(reply({blocks:rows.map(x=>({username:x.username,nickname:x.nickname,createdAt:x.created_at}))}));}
   if(path==='/api/blocks'&&method==='POST'){const b=parse(z.object({username:z.string().min(3).max(32)}).strict(),await body(ctx));const u=await resolve(ctx,b.username);if(!u||u.id===ctx.userId)err(404,'NOT_FOUND');const rs=await env.DB.batch(await blockCascade(ctx,ctx.userId,u!.id));if(rs.some(x=>x.success===false))err(500,'INTERNAL_ERROR');return security(reply({blocked:true},201));}
   if(path.startsWith('/api/blocks/')&&method==='DELETE'){const u=await resolve(ctx,decodeURIComponent(path.slice(13)));if(!u)err(404,'NOT_FOUND');const r=await run(env.DB,'DELETE FROM blocks WHERE blocker_id=? AND blocked_id=?',ctx.userId,u.id);if(!r.meta?.changes)err(404,'NOT_FOUND');return security(empty());}
-  if(path==='/api/conversations'&&method==='GET'){const rows=await all<any>(env.DB,"SELECT c.id,c.kind,c.title,c.created_at,cm.role FROM conversations c JOIN conversation_members cm ON cm.conversation_id=c.id WHERE cm.user_id=? AND cm.status='active' ORDER BY c.created_at DESC",ctx.userId);const conversations=[];for(const x of rows){let other=null;if(x.kind==='direct'){const u=await first<UserRow>(env.DB,"SELECT u.* FROM conversation_members cm JOIN users u ON u.id=cm.user_id WHERE cm.conversation_id=? AND cm.user_id<>? AND cm.status='active'",x.id,ctx.userId);if(!u||await isBlockedEitherWay(env.DB,ctx.userId,u.id))continue;other=await await userSummary(ctx,u,await getPrivacy(env.DB,u.id),true)}const last=await first<any>(env.DB,'SELECT body,created_at FROM messages WHERE conversation_id=? ORDER BY created_at DESC,id DESC LIMIT 1',x.id);conversations.push({id:x.id,kind:x.kind,title:x.kind==='group'?x.title:null,other,createdAt:x.created_at,lastMessageAt:last?.created_at||x.created_at,lastMessage:last?.body?.slice(0,160)||''})}return security(reply({conversations}));}
+  if (path === '/api/conversations' && method === 'GET') {
+    const rows = await all<any>(env.DB, "SELECT c.id,c.kind,c.title,c.created_at,cm.role FROM conversations c JOIN conversation_members cm ON cm.conversation_id=c.id WHERE cm.user_id=? AND cm.status='active'", ctx.userId);
+    const conversations = [];
+    for (const conversation of rows) {
+      let other = null;
+      if (conversation.kind === 'direct') {
+        const user = await first<UserRow>(env.DB, "SELECT u.* FROM conversation_members cm JOIN users u ON u.id=cm.user_id WHERE cm.conversation_id=? AND cm.user_id<>? AND cm.status='active'", conversation.id, ctx.userId);
+        if (!user || await isBlockedEitherWay(env.DB, ctx.userId, user.id)) continue;
+        other = await userSummary(ctx, user, await getPrivacy(env.DB, user.id), true);
+      }
+      const last = await first<any>(env.DB, "SELECT m.body,m.created_at FROM messages m WHERE m.conversation_id=? AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id=? AND b.blocked_id=m.sender_id) OR (b.blocker_id=m.sender_id AND b.blocked_id=?)) ORDER BY m.created_at DESC,m.id DESC LIMIT 1", conversation.id, ctx.userId, ctx.userId);
+      conversations.push({ id:conversation.id, kind:conversation.kind, title:conversation.kind==='group'?conversation.title:null, other, createdAt:conversation.created_at, lastMessageAt:last?.created_at||conversation.created_at, lastMessage:last?.body?.slice(0,160)||'' });
+    }
+    conversations.sort((a, b) => b.lastMessageAt.localeCompare(a.lastMessageAt) || b.createdAt.localeCompare(a.createdAt));
+    return security(reply({ conversations }));
+  }
   if (path === '/api/conversations/direct' && method === 'POST') {
     const input = parse(z.object({ username: z.string().min(3).max(32) }).strict(), await body(ctx));
     const user = await resolve(ctx, input.username);
@@ -205,6 +221,46 @@ export async function handleApi(request:Request, env:Env):Promise<Response>{
   }
   const cm=path.match(/^\/api\/conversations\/([^/]+)(?:\/block|\/messages)?$/); if(cm&&path.endsWith('/block')&&method==='POST'){const c=await member(ctx,cm[1]);if(c.kind!=='direct')err(404,'NOT_FOUND');const o=await first<any>(env.DB,"SELECT user_id FROM conversation_members WHERE conversation_id=? AND user_id<>? AND status='active'",c.id,ctx.userId);if(!o)err(404,'NOT_FOUND');const rs=await env.DB.batch(await blockCascade(ctx,ctx.userId,o.user_id));if(rs.some(x=>x.success===false))err(500,'INTERNAL_ERROR');return security(reply({blocked:true},201));}
   if(path==='/api/groups'&&method==='POST'){const b=parse(z.object({title:z.string().trim().min(1).max(80)}).strict(),await body(ctx));const id=newId(),t=now();const rs=await env.DB.batch([statement(env.DB,'INSERT INTO conversations(id,kind,title,created_by) VALUES(?,?,?,?)',id,'group',b.title,ctx.userId),statement(env.DB,"INSERT INTO conversation_members(conversation_id,user_id,role,status,joined_at) VALUES(?,?, 'owner','active',?)",id,ctx.userId,t)]);if(rs.some(x=>x.success===false))err(500,'INTERNAL_ERROR');return security(reply({conversationId:id,title:b.title},201));}
+  const groupMembersPath = path.match(/^\/api\/groups\/([^/]+)\/members$/);
+  if (groupMembersPath && method === 'GET') {
+    const conversation = await member(ctx, groupMembersPath[1]);
+    if (conversation.kind !== 'group') err(404, 'NOT_FOUND');
+    const rows = await all<UserRow & { role: 'owner' | 'member' }>(env.DB, "SELECT u.*,cm.role FROM conversation_members cm JOIN users u ON u.id=cm.user_id WHERE cm.conversation_id=? AND cm.status='active' ORDER BY CASE cm.role WHEN 'owner' THEN 0 ELSE 1 END,cm.joined_at,u.username COLLATE NOCASE", conversation.id);
+    const members = [];
+    for (const user of rows) {
+      if (user.id !== ctx.userId && await isBlockedEitherWay(env.DB, ctx.userId!, user.id)) continue;
+      const summary = await userSummary(ctx, user, await getPrivacy(env.DB, user.id));
+      members.push({ username:summary.username, nickname:summary.nickname, avatarUrl:summary.avatarUrl, role:user.role, isSelf:user.id===ctx.userId });
+    }
+    return security(reply({ members }));
+  }
+  const groupLeavePath = path.match(/^\/api\/groups\/([^/]+)\/leave$/);
+  if (groupLeavePath && method === 'POST') {
+    const conversation = await member(ctx, groupLeavePath[1]);
+    if (conversation.kind !== 'group') err(404, 'NOT_FOUND');
+    const result = await run(env.DB, "UPDATE conversation_members SET status='left',joined_at=NULL WHERE conversation_id=? AND user_id=? AND status='active' AND role='member'", conversation.id, ctx.userId);
+    if (!result.meta?.changes) {
+      const owner = await first(env.DB, "SELECT 1 FROM conversation_members WHERE conversation_id=? AND user_id=? AND status='active' AND role='owner'", conversation.id, ctx.userId);
+      if (owner) err(409, 'OWNER_CANNOT_LEAVE');
+      err(404, 'NOT_FOUND');
+    }
+    return security(reply({ left:true }));
+  }
+  const groupRemovePath = path.match(/^\/api\/groups\/([^/]+)\/members\/([^/]+)$/);
+  if (groupRemovePath && method === 'DELETE') {
+    const conversation = await member(ctx, groupRemovePath[1]);
+    if (conversation.kind !== 'group') err(404, 'NOT_FOUND');
+    const owner = await first(env.DB, "SELECT 1 FROM conversation_members WHERE conversation_id=? AND user_id=? AND status='active' AND role='owner'", conversation.id, ctx.userId);
+    if (!owner) err(403, 'FORBIDDEN');
+    let username: string;
+    try { username = decodeURIComponent(groupRemovePath[2]); } catch { err(400, 'INVALID_INPUT'); }
+    const target = await resolve(ctx, username!);
+    if (!target || target.id === ctx.userId) err(404, 'NOT_FOUND');
+    const result = await run(env.DB, "UPDATE conversation_members SET status='left',joined_at=NULL WHERE conversation_id=? AND user_id=? AND status='active' AND role='member'", conversation.id, target.id);
+    if (!result.meta?.changes) err(404, 'NOT_FOUND');
+    return security(reply({ removed:true }));
+  }
+
   if (path.startsWith('/api/groups/') && path.endsWith('/invites') && method === 'POST') {
     await limit(ctx, `invite:${ctx.userId}`, 20, 60);
     const conversationId = path.split('/')[3] || '';
@@ -288,7 +344,7 @@ export async function handleApi(request:Request, env:Env):Promise<Response>{
     try {
       const results = await env.DB.batch([
         statement(env.DB, "UPDATE group_invites SET status=?,updated_at=? WHERE id=? AND invitee_id=? AND status='pending' AND (?=0 OR (EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=? AND user_id=? AND status='invited') AND EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=? AND user_id=? AND status='active')))", accept ? 'accepted' : 'declined', timestamp, invite!.id, ctx.userId, accept ? 1 : 0, invite!.conversation_id, ctx.userId, invite!.conversation_id, invite!.inviter_id),
-        statement(env.DB, "UPDATE conversation_members SET status=?,joined_at=? WHERE conversation_id=? AND user_id=? AND status='invited' AND EXISTS (SELECT 1 FROM group_invites WHERE id=? AND status='accepted')", accept ? 'active' : 'left', accept ? timestamp : null, invite!.conversation_id, ctx.userId, invite!.id),
+        statement(env.DB, "UPDATE conversation_members SET status=?,joined_at=? WHERE conversation_id=? AND user_id=? AND status='invited' AND EXISTS (SELECT 1 FROM group_invites WHERE id=? AND status=?)", accept ? 'active' : 'left', accept ? timestamp : null, invite!.conversation_id, ctx.userId, invite!.id, accept ? 'accepted' : 'declined'),
       ]);
       if (!results[0]?.meta?.changes) err(404, 'NOT_FOUND');
       if (accept && !results[1]?.meta?.changes) err(409, 'INVITE_EXPIRED');

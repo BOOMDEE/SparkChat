@@ -122,6 +122,7 @@ describe('SparkChat on Cloudflare Workers', () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ ok: true });
     expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(response.headers.get('cache-control')).toBe('no-store');
     const missing = await new Client().get('/api/not-a-route');
     expect(missing.status).toBe(401);
   });
@@ -141,6 +142,7 @@ describe('SparkChat on Cloudflare Workers', () => {
     expect(stored?.password_hash).not.toContain('correct-horse');
     const me = await client.get('/api/me');
     expect(me.status).toBe(200);
+    expect(me.headers.get('cache-control')).toBe('no-store');
     const invalid = await new Client().post('/api/auth/register', { username: 'ab', nickname: 'X', password: 'short' });
     expect(invalid.status).toBe(400);
   });
@@ -216,6 +218,73 @@ describe('SparkChat on Cloudflare Workers', () => {
     const accepted = await guest.post(`/api/group-invites/${invite.id}/accept`);
     expect(accepted.status).toBe(200);
     expect((await guest.get('/api/conversations').then((r) => r.json()) as { conversations: unknown[] }).conversations).toHaveLength(1);
+  });
+
+  it('releases a group capacity slot when an invite is declined and permits a fresh invite', async () => {
+    const ownerName = `declowner${registrationSequence}`;
+    const guestName = `declguest${registrationSequence}`;
+    const owner = await register(ownerName);
+    const guest = await register(guestName);
+    await becomeFriends(owner, guest, guestName);
+    const group = await owner.post('/api/groups', { title: 'Declined invite' });
+    const conversationId = (await group.json() as { conversationId: string }).conversationId;
+    await owner.post(`/api/groups/${conversationId}/invites`, { usernames: [guestName] });
+    const invite = ((await guest.get('/api/group-invites').then((r) => r.json())) as { invites: Array<{ id: string }> }).invites[0];
+    expect((await guest.post(`/api/group-invites/${invite.id}/decline`)).status).toBe(200);
+    const membership = await db.prepare('SELECT status FROM conversation_members WHERE conversation_id=? AND user_id=(SELECT id FROM users WHERE username=?)').bind(conversationId, guestName).first<{ status: string }>();
+    expect(membership?.status).toBe('left');
+    expect((await owner.post(`/api/groups/${conversationId}/invites`, { usernames: [guestName] })).status).toBe(201);
+    const renewed = ((await guest.get('/api/group-invites').then((r) => r.json())) as { invites: Array<{ id: string }> }).invites[0];
+    expect((await guest.post(`/api/group-invites/${renewed.id}/accept`)).status).toBe(200);
+  });
+
+  it('lets active group members view the roster, members leave, and only owners remove members', async () => {
+    const ownerName = `manageowner${registrationSequence}`;
+    const guestName = `manageguest${registrationSequence}`;
+    const outsiderName = `manageother${registrationSequence}`;
+    const owner = await register(ownerName);
+    const guest = await register(guestName);
+    const outsider = await register(outsiderName);
+    await becomeFriends(owner, guest, guestName);
+    const group = await owner.post('/api/groups', { title: 'Membership management' });
+    const conversationId = (await group.json() as { conversationId: string }).conversationId;
+    await owner.post(`/api/groups/${conversationId}/invites`, { usernames: [guestName] });
+    const invitation = ((await guest.get('/api/group-invites').then((r) => r.json())) as { invites: Array<{ id: string }> }).invites[0];
+    await guest.post(`/api/group-invites/${invitation.id}/accept`);
+    const roster = ((await owner.get(`/api/groups/${conversationId}/members`).then((r) => r.json())) as { members: Array<{ username: string; role: string }> }).members;
+    expect(roster.map((item) => [item.username, item.role])).toEqual([[ownerName, 'owner'], [guestName, 'member']]);
+    expect((await outsider.get(`/api/groups/${conversationId}/members`)).status).toBe(404);
+    expect((await guest.delete(`/api/groups/${conversationId}/members/${ownerName}`)).status).toBe(403);
+    expect((await guest.post(`/api/groups/${conversationId}/leave`)).status).toBe(200);
+    expect((await guest.get(`/api/conversations/${conversationId}/messages`)).status).toBe(404);
+    expect((await owner.post(`/api/groups/${conversationId}/leave`)).status).toBe(409);
+    await owner.post(`/api/groups/${conversationId}/invites`, { usernames: [guestName] });
+    const renewed = ((await guest.get('/api/group-invites').then((r) => r.json())) as { invites: Array<{ id: string }> }).invites[0];
+    await guest.post(`/api/group-invites/${renewed.id}/accept`);
+    expect((await owner.delete(`/api/groups/${conversationId}/members/${guestName}`)).status).toBe(200);
+    expect((await guest.get(`/api/conversations/${conversationId}/messages`)).status).toBe(404);
+  });
+
+  it('sorts chats by the latest visible message and hides blocked group-message previews', async () => {
+    const ownerName = `previewowner${registrationSequence}`;
+    const guestName = `previewguest${registrationSequence}`;
+    const owner = await register(ownerName);
+    const guest = await register(guestName);
+    await becomeFriends(owner, guest, guestName);
+    const olderGroup = await owner.post('/api/groups', { title: 'Older group' });
+    const olderId = (await olderGroup.json() as { conversationId: string }).conversationId;
+    const newerGroup = await owner.post('/api/groups', { title: 'Newer group' });
+    const newerId = (await newerGroup.json() as { conversationId: string }).conversationId;
+    expect((await owner.post(`/api/conversations/${newerId}/messages`, { body: 'Newer visible message' })).status).toBe(201);
+    await owner.post(`/api/groups/${olderId}/invites`, { usernames: [guestName] });
+    const invite = ((await guest.get('/api/group-invites').then((r) => r.json())) as { invites: Array<{ id: string }> }).invites[0];
+    await guest.post(`/api/group-invites/${invite.id}/accept`);
+    expect((await owner.post(`/api/conversations/${olderId}/messages`, { body: 'Latest visible message' })).status).toBe(201);
+    expect((await guest.post(`/api/conversations/${olderId}/messages`, { body: 'Secret blocked preview' })).status).toBe(201);
+    expect((await owner.post('/api/blocks', { username: guestName })).status).toBe(201);
+    const conversations = ((await owner.get('/api/conversations').then((r) => r.json())) as { conversations: Array<{ title: string; lastMessage: string }> }).conversations;
+    expect(conversations[0]).toMatchObject({ title: 'Older group', lastMessage: 'Latest visible message' });
+    expect(JSON.stringify(conversations)).not.toContain('Secret blocked preview');
   });
 
   it('handles concurrent duplicate group invitations without reporting unrelated pending rows', async () => {

@@ -25,9 +25,11 @@ pnpm dev
 
 ```bash
 pnpm db:local:migrate
+pnpm lint
 pnpm typecheck
 pnpm test
 pnpm build
+pnpm quality
 pnpm exec wrangler deploy --dry-run
 ```
 
@@ -42,7 +44,7 @@ pnpm exec wrangler deploy --dry-run
 
 ## GitHub Actions 部署
 
-`.github/workflows/deploy.yml` 在 Pull Request 上验证依赖、类型、测试、构建和 Wrangler 配置；推送到 `main` 或从 `main` 手动触发时才会尝试部署，并且先应用远程 D1 migration，再发布 Worker。第三方 Actions 固定到完整 commit SHA。启用它需由仓库维护者在 GitHub Actions 配置 Cloudflare API token、account ID 和 `D1_DATABASE_ID`，并在 Cloudflare 预先创建名称匹配的 D1 `sparkchat` 与私有 R2 `sparkchat-media`。不要在测试或本地开发中调用真实远程部署。
+`.github/workflows/test.yml` 在 Pull Request 和 `main` 推送上运行 `pnpm quality`、Wrangler 配置校验与 dry-run；PR 预览 workflow 上传 7 天构建产物。生产部署 workflow 仅支持从 `main` 手动触发，先预检 Cloudflare API token、account ID 和 `D1_DATABASE_ID`，再应用远程 D1 migration 并发布 Worker；推送不会自动部署。Cloudflare token 仅提供给预检、远程迁移和部署步骤，依赖安装、测试、构建及 dry-run 不得接触 token。第三方 Actions 固定到完整 commit SHA。启用发布需由仓库维护者在 GitHub Actions 配置上述变量/secret，并在 Cloudflare 预先创建名称匹配的 D1 `sparkchat` 与私有 R2 `sparkchat-media`。不要在测试或本地开发中调用真实远程部署。
 
 ## 贡献检查表
 
@@ -52,6 +54,7 @@ pnpm exec wrangler deploy --dry-run
 4. 用户可见行为改变时同步更新 README、安全说明和相关测试，不要把规划项写成已实现。
 5. 提交前运行上述检查，执行 `git diff --check`（若工作副本有 Git 元数据），检查 `git status` 和锁文件；不要提交 `.env`、`.dev.vars`、D1 数据、Wrangler 状态、R2 文件、凭据或构建产物。
 6. SparkChat 使用 Apache-2.0，版权署名尹嘉骐。未经授权不要引入第三方资源或移除许可证声明。
+7. Git 提交标题使用英文 Conventional Commit 格式：`type(scope): concise summary`，scope 可省略；例如 `feat: add group member controls`。
 
 ## 安全问题
 
@@ -86,9 +89,11 @@ Run checks with:
 
 ```bash
 pnpm db:local:migrate
+pnpm lint
 pnpm typecheck
 pnpm test
 pnpm build
+pnpm quality
 pnpm exec wrangler deploy --dry-run
 ```
 
@@ -103,7 +108,7 @@ Tests run in the Cloudflare Workers runtime with isolated D1/R2 bindings and fic
 
 ### GitHub Actions deployment
 
-`.github/workflows/deploy.yml` verifies dependencies, types, tests, build, and Wrangler config on pull requests. Pushes to `main` and manual runs from `main` can deploy; remote D1 migrations run before Worker deployment. Third-party Actions are pinned to full commit SHAs. Enabling deployment requires maintainers to configure a Cloudflare API token, account ID, and `D1_DATABASE_ID` in GitHub Actions, and create matching Cloudflare resources: D1 `sparkchat` and private R2 `sparkchat-media`. Do not call remote deployment from tests or routine local development.
+`.github/workflows/test.yml` runs `pnpm quality`, Wrangler config validation, and a dry-run on pull requests and pushes to `main`; a separate preview workflow uploads a build artifact for seven days. Production deployment is available only through a manual workflow dispatch from `main`; it preflights the Cloudflare API token, account ID, and `D1_DATABASE_ID`, then applies remote D1 migrations before deploying the Worker. Pushes do not deploy. The Cloudflare token is limited to preflight, remote-migration, and deploy steps; dependency installation, tests, build, and dry-run must not have access to it. Third-party Actions are pinned to full commit SHAs. Enabling deployment requires maintainers to configure these GitHub Actions secrets/variables and create matching Cloudflare resources: D1 `sparkchat` and private R2 `sparkchat-media`. Do not call remote deployment from tests or routine local development.
 
 ### Contribution checklist
 
@@ -113,5 +118,6 @@ Tests run in the Cloudflare Workers runtime with isolated D1/R2 bindings and fic
 4. Update README/security notes/tests for user-visible changes. Do not describe roadmap items as implemented.
 5. Run the checks above and `git diff --check` (if Git metadata exists); inspect `git status` and the lockfile. Never commit `.env`, `.dev.vars`, D1 state, Wrangler state, R2 files, credentials, or build output.
 6. SparkChat is Apache-2.0, copyright 尹嘉骐. Do not add unlicensed third-party assets or remove license notices.
+7. Use English Conventional Commit titles in the form `type(scope): concise summary`; scope is optional, e.g. `feat: add group member controls`.
 
 Do not publish exploitable vulnerabilities, working credentials, private messages, or production data in public discussions or commits. A private reporting channel is not configured; maintainers must add and verify one in `SECURITY.md` before making the repository public.

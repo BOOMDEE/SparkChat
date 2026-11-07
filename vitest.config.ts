@@ -8,7 +8,7 @@ export default defineConfig({
     }),
   ],
   test: {
-    include: ['tests/**/*.test.ts'],
+    include: ['tests/**/*.test.ts', 'src/client/**/*.test.tsx'],
     testTimeout: 30_000,
     hookTimeout: 30_000,
   },
