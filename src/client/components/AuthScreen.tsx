@@ -54,7 +54,6 @@ export function AuthScreen({ locale, onLocale, onSubmit, busy, error }: {
               maxLength={32}
               pattern="[A-Za-z0-9_]+"
               autoComplete="username"
-              placeholder={t('usernamePlaceholder', locale)}
               required
             />
             {signup && <Field
@@ -63,7 +62,6 @@ export function AuthScreen({ locale, onLocale, onSubmit, busy, error }: {
               onChange={(event) => setNickname(event.target.value)}
               maxLength={40}
               autoComplete="nickname"
-              placeholder={t('nicknamePlaceholder', locale)}
               required
             />}
             <Field
@@ -74,7 +72,6 @@ export function AuthScreen({ locale, onLocale, onSubmit, busy, error }: {
               minLength={signup ? 12 : 1}
               maxLength={128}
               autoComplete={signup ? 'new-password' : 'current-password'}
-              placeholder={t('passwordPlaceholder', locale)}
               helpText={t('passwordHint', locale)}
               helpTextId="auth-password-hint"
               required
@@ -84,7 +81,6 @@ export function AuthScreen({ locale, onLocale, onSubmit, busy, error }: {
               value={sparkCallUsername}
               onChange={(event) => setSparkCallUsername(event.target.value)}
               maxLength={64}
-              placeholder={t('callPlaceholder', locale)}
               helpText={t('sparkCallHint', locale)}
               helpTextId="auth-call-hint"
             />}

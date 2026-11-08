@@ -8,7 +8,7 @@ SparkChat 是自托管、单服务器聊天应用，不支持跨服务器好友�
 
 核心规则包括：SparkChat ID、Nickname 和 Password 由用户自选；SparkCall 用户名是独立资料字段；资料字段和私信/好友请求/群邀请分别控制；屏蔽优先；群组必须接受邀请后才能加入；文件和消息分开存储，以 `file<...>` 引用关联；界面支持简体中文与英文。
 
-不要擅自加入跨服聊天、管理员绕过隐私、外链抓取/预览、原始 HTML 消息渲染、公开 R2 文件、端到端加密宣传、跟踪分析或其他未经批准的云服务。
+不要擅自加入跨服聊天、管理员绕过隐私、外链抓取/预览、原始 HTML 消息渲染、公开 R2 文件、跟踪分析或其他未经批准的云服务。修改现有端到端加密协议或安全边界时，必须同步更新 `SECURITY.md`、数据格式说明和密码学/权限测试；不得作出绝对安全承诺。
 
 ## 本地开发
 
@@ -72,7 +72,7 @@ SparkChat is a self-hosted, single-server chat application. Federation and cross
 
 Core rules include user-chosen SparkChat IDs, nicknames, and passwords; a separate SparkCall username; independent controls for profile fields, direct messages, friend requests, and group invitations; block precedence; explicit acceptance before joining groups; separate file/message storage linked with `file<...>`; and Simplified Chinese/English UI.
 
-Do not add cross-server chat, admin privacy bypasses, remote URL fetching/previews, raw HTML messages, public R2 files, unsupported end-to-end-encryption claims, tracking analytics, or another cloud service without approval.
+Do not add cross-server chat, admin privacy bypasses, remote URL fetching/previews, raw HTML messages, public R2 files, tracking analytics, or another cloud service without approval. Changes to the existing end-to-end encryption protocol or security boundaries must update `SECURITY.md`, data-format documentation, and cryptographic/authorization tests; never make absolute-security claims.
 
 ### Local development
 

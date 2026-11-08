@@ -47,6 +47,8 @@ export interface UserRow {
   username: string;
   nickname: string;
   password_hash: string;
+  encryption_public_key: string | null;
+  signing_public_key: string | null;
   sparkcall_username: string | null;
   avatar_media_id: string | null;
   last_seen: string;

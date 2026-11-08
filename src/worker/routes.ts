@@ -3,21 +3,27 @@ import {
   all, first, run, statement, isConstraintError, type Env, type D1Statement, type MediaRow, type UserRow,
 } from './platform.js';
 import {
-  ApiError, buildSparkCallUrl, extractFileReferences, hashPassword, hashToken,
+  ApiError, buildSparkCallUrl, hashPassword, hashToken,
   newId, newSessionToken, normalizeUsername, readCookie, safeOriginalName,
   validateSparkCallUsername, validateUsername, verifyPassword, setSessionCookie,
   clearSessionCookie, detectImageMime,
 } from './domain.js';
+import { isPublicEcKey, unsignedMessagePayload, type EncryptedMessage, type PublicEcKey } from '../shared/e2ee.js';
 import {
   areFriends, canInviteToGroup, canSendDirectMessage, canSendFriendRequest,
   getPrivacy, groupMemberStatus, isBlockedEitherWay, mayView, type PrivacyRow,
 } from './policy.js';
+import { dispatchWebhook, safeWebhookUrl } from './webhook.js';
 
 const COOKIE = 'sparkchat_session';
 const MAX_ATTACHMENT = 20 * 1024 * 1024;
 const MAX_AVATAR = 5 * 1024 * 1024;
 const MAX_JSON_BODY = 256 * 1024;
 const jsonHeaders = { 'content-type': 'application/json; charset=utf-8' };
+const publicKeySchema = z.object({ kty:z.literal('EC'),crv:z.literal('P-256'),x:z.string().regex(/^[A-Za-z0-9_-]{43}$/),y:z.string().regex(/^[A-Za-z0-9_-]{43}$/) }).strict();
+const wrappedKeySchema = z.object({ userId:z.string().regex(/^[a-f0-9]{32}$/),ephemeralPublicKey:publicKeySchema,iv:z.string().regex(/^[A-Za-z0-9_-]{16}$/),encryptedKey:z.string().regex(/^[A-Za-z0-9_-]{64}$/) }).strict();
+const encryptedPayloadSchema = z.object({ version:z.literal(1),epoch:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),iv:z.string().regex(/^[A-Za-z0-9_-]{16}$/),ciphertext:z.string().regex(/^[A-Za-z0-9_-]{1,14000}$/),recipients:z.array(wrappedKeySchema).min(1).max(50),signature:z.string().regex(/^[A-Za-z0-9_-]{86}$/) }).strict();
+const encryptedMessageSchema = z.object({ messageId:z.string().regex(/^[a-f0-9]{32}$/),encryptedPayload:encryptedPayloadSchema,attachmentIds:z.array(z.string().regex(/^[a-f0-9]{32}$/)).max(20),replyToMessageId:z.string().regex(/^[a-f0-9]{32}$/).nullable().optional().default(null) }).strict();
 const privacyPatch = z.object({
   idVisibility: z.enum(['all','friends','self']).optional(), idDiscoverable: z.boolean().optional(),
   nicknameVisibility: z.enum(['all','friends','self']).optional(), avatarVisibility: z.enum(['all','friends','self']).optional(),
@@ -25,9 +31,9 @@ const privacyPatch = z.object({
   friendsVisibility: z.enum(['all','friends','self']).optional(), directMessages: z.enum(['all','friends','closed']).optional(),
   friendRequests: z.enum(['all','closed']).optional(), groupInvites: z.enum(['all','friends','closed']).optional(),
 }).strict();
-const registerSchema = z.object({ username:z.string().min(3).max(32), nickname:z.string().trim().min(1).max(40), password:z.string().min(12).max(128), sparkCallUsername:z.string().trim().max(64).optional().default('') }).strict();
+const registerSchema = z.object({ username:z.string().min(3).max(32), nickname:z.string().trim().min(1).max(40), password:z.string().min(12).max(128), sparkCallUsername:z.string().trim().max(64).optional().default(''),encryptionPublicKey:publicKeySchema,signingPublicKey:publicKeySchema }).strict();
 
-type Ctx = { request: Request; env: Env; url: URL; userId: string | null };
+type Ctx = { request: Request; env: Env; url: URL; userId: string | null; executionContext?: ExecutionContext };
 function err(status:number, code:string):never { throw new ApiError(status, code); }
 function reply(data:unknown, status=200, headers?:HeadersInit) { const h=new Headers(jsonHeaders); if(headers) new Headers(headers).forEach((v,k)=>h.set(k,v)); return new Response(JSON.stringify(data),{status,headers:h}); }
 function empty(status=204, headers?:HeadersInit) { return new Response(null,{status,headers}); }
@@ -89,7 +95,10 @@ async function userSummary(ctx: Ctx, user: UserRow, privacy: PrivacyRow, friend 
   };
 }
 function presence(last:string):'online'|'recent'|null { const age=Date.now()-Date.parse(last); return age<=120000?'online':age<=86400000?'recent':null; }
-async function selfUser(ctx:Ctx) { const u=await first<UserRow>(ctx.env.DB,'SELECT * FROM users WHERE id=?',uid(ctx)); if(!u) err(401,'AUTH_REQUIRED'); const p=await getPrivacy(ctx.env.DB,u.id); return {username:u.username,nickname:u.nickname,sparkCallUsername:u.sparkcall_username,avatarUrl:u.avatar_media_id?`/api/media/${u.avatar_media_id}`:null,createdAt:u.created_at,privacy:privacyView(p)}; }
+function publicKeyFromStorage(value:string|null|undefined):PublicEcKey|null { try { const parsed=JSON.parse(value||'null'); return isPublicEcKey(parsed)?parsed:null; } catch { return null; } }
+async function validPublicKeys(encryption:PublicEcKey,signing:PublicEcKey):Promise<boolean> { try { await crypto.subtle.importKey('jwk',encryption,{name:'ECDH',namedCurve:'P-256'},false,[]); await crypto.subtle.importKey('jwk',signing,{name:'ECDSA',namedCurve:'P-256'},false,['verify']); return true; } catch { return false; } }
+function decodeBase64url(value:string):Uint8Array<ArrayBuffer> { const padded=value.replaceAll('-','+').replaceAll('_','/')+'='.repeat((4-value.length%4)%4); const binary=atob(padded); const bytes=new Uint8Array(new ArrayBuffer(binary.length));for(let i=0;i<binary.length;i++)bytes[i]=binary.charCodeAt(i);return bytes; }
+async function selfUser(ctx:Ctx) { const u=await first<UserRow>(ctx.env.DB,'SELECT * FROM users WHERE id=?',uid(ctx)); if(!u) err(401,'AUTH_REQUIRED'); const p=await getPrivacy(ctx.env.DB,u.id); return {cryptoUserId:u.id,encryptionPublicKey:publicKeyFromStorage(u.encryption_public_key),signingPublicKey:publicKeyFromStorage(u.signing_public_key),username:u.username,nickname:u.nickname,sparkCallUsername:u.sparkcall_username,avatarUrl:u.avatar_media_id?`/api/media/${u.avatar_media_id}`:null,createdAt:u.created_at,privacy:privacyView(p)}; }
 function privacyView(p:any){return {idVisibility:p.id_visibility,idDiscoverable:Boolean(p.id_discoverable),nicknameVisibility:p.nickname_visibility,avatarVisibility:p.avatar_visibility,sparkCallVisibility:p.sparkcall_visibility,presenceVisibility:p.presence_visibility,friendsVisibility:p.friends_visibility,directMessages:p.direct_messages,friendRequests:p.friend_requests,groupInvites:p.group_invites};}
 async function resolve(ctx:Ctx,name:string){return first<UserRow>(ctx.env.DB,'SELECT * FROM users WHERE username=? COLLATE NOCASE',normalizeUsername(name));}
 async function authenticate(ctx: Ctx): Promise<string | null> {
@@ -107,6 +116,27 @@ async function authenticate(ctx: Ctx): Promise<string | null> {
   return session.user_id;
 }
 async function limit(ctx:Ctx,key:string,max:number,seconds:number){ const t=Math.floor(Date.now()/1000); const w=t-t%seconds; const r=await first<{count:number}>(ctx.env.DB,`INSERT INTO rate_limits(key,window_start,count) VALUES(?,?,1) ON CONFLICT(key) DO UPDATE SET count=CASE WHEN rate_limits.window_start=? THEN rate_limits.count+1 ELSE 1 END, window_start=? RETURNING count`,key,w,w,w); if(!r||r.count>max)err(429,'RATE_LIMITED'); }
+async function emitReceivedMessageWebhooks(ctx:Ctx,recipientIds:string[],conversationId:string,messageId:string,sender:UserRow):Promise<void>{
+  if(!ctx.executionContext)return;
+  const privacy=await getPrivacy(ctx.env.DB,sender.id);
+  const clickUrl=new URL('/',ctx.url.origin);
+  clickUrl.searchParams.set('conversation',conversationId);
+  for(const recipientId of new Set(recipientIds.filter((id)=>id!==sender.id))){
+    const config=await first<{endpoint_url:string}>(ctx.env.DB,'SELECT endpoint_url FROM user_webhooks WHERE user_id=?',recipientId);
+    const endpoint=config&&safeWebhookUrl(config.endpoint_url);
+    if(!endpoint)continue;
+    const viewer={...ctx,userId:recipientId};
+    const senderSummary=await userSummary(viewer,sender,privacy,await areFriends(ctx.env.DB,recipientId,sender.id));
+    const senderName=senderSummary.nickname||senderSummary.username||null;
+    const body=senderName?`你收到了来自${senderName}的新消息。点击链接查看`:`你收到了一条新消息。点击链接查看`;
+    dispatchWebhook(ctx.executionContext,endpoint,{
+      eventId:newId(),type:'message.received',occurredAt:now(),conversationId,messageId,
+      actorUserId:sender.id,senderName,clickUrl:clickUrl.href,
+      notification:{title:'新消息',body,actionLabel:'点击查看',actionUrl:clickUrl.href},
+      notificationEnglish:{title:'New message',body:senderName?`You received a new message from ${senderName}. Click the link to view it.`:'You received a new message. Click the link to view it.',actionLabel:'View message',actionUrl:clickUrl.href},
+    });
+  }
+}
 function sameOrigin(ctx: Ctx) {
   if (ctx.request.method === 'GET' || ctx.request.method === 'HEAD') return;
   if (ctx.request.headers.get('X-SparkChat-Request') !== '1') err(403, 'CSRF_REJECTED');
@@ -126,18 +156,89 @@ function security(response: Response) {
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 async function member(ctx:Ctx,id:string){ const c=await first<any>(ctx.env.DB,'SELECT * FROM conversations WHERE id=?',id); if(!c||await groupMemberStatus(ctx.env.DB,id,uid(ctx))!=='active')err(404,'NOT_FOUND'); return c; }
-async function blockCascade(ctx:Ctx,a:string,b:string):Promise<D1Statement[]>{ const t=now(); const inv=await all<any>(ctx.env.DB,"SELECT conversation_id,invitee_id FROM group_invites WHERE status='pending' AND ((inviter_id=? AND invitee_id=?) OR (inviter_id=? AND invitee_id=?))",a,b,b,a); const s=[statement(ctx.env.DB,'INSERT OR IGNORE INTO blocks(blocker_id,blocked_id) VALUES(?,?)',a,b),statement(ctx.env.DB,"UPDATE friend_requests SET status=CASE WHEN status='accepted' THEN 'removed' ELSE 'cancelled' END,updated_at=? WHERE status IN ('pending','accepted') AND pair_low=? AND pair_high=?",t,...pair(a,b)),statement(ctx.env.DB,"UPDATE group_invites SET status='cancelled',updated_at=? WHERE status='pending' AND ((inviter_id=? AND invitee_id=?) OR (inviter_id=? AND invitee_id=?))",t,a,b,b,a)]; for(const i of inv)s.push(statement(ctx.env.DB,"UPDATE conversation_members SET status='left' WHERE conversation_id=? AND user_id=? AND status='invited'",i.conversation_id,i.invitee_id)); return s; }
+async function blockCascade(ctx:Ctx,a:string,b:string):Promise<D1Statement[]>{
+  const t=now();
+  const inv=await all<any>(ctx.env.DB,"SELECT conversation_id,invitee_id FROM group_invites WHERE status='pending' AND ((inviter_id=? AND invitee_id=?) OR (inviter_id=? AND invitee_id=?))",a,b,b,a);
+  const s=[
+    statement(ctx.env.DB,'INSERT OR IGNORE INTO blocks(blocker_id,blocked_id) VALUES(?,?)',a,b),
+    statement(ctx.env.DB,"UPDATE conversations SET crypto_epoch=crypto_epoch+1 WHERE kind='group' AND id IN (SELECT a.conversation_id FROM conversation_members a JOIN conversation_members b ON b.conversation_id=a.conversation_id WHERE a.user_id=? AND b.user_id=? AND a.status='active' AND b.status='active')",a,b),
+    statement(ctx.env.DB,"UPDATE friend_requests SET status=CASE WHEN status='accepted' THEN 'removed' ELSE 'cancelled' END,updated_at=? WHERE status IN ('pending','accepted') AND pair_low=? AND pair_high=?",t,...pair(a,b)),
+    statement(ctx.env.DB,"UPDATE group_invites SET status='cancelled',updated_at=? WHERE status='pending' AND ((inviter_id=? AND invitee_id=?) OR (inviter_id=? AND invitee_id=?))",t,a,b,b,a),
+  ];
+  for(const i of inv)s.push(statement(ctx.env.DB,"UPDATE conversation_members SET status='left' WHERE conversation_id=? AND user_id=? AND status='invited'",i.conversation_id,i.invitee_id));
+  return s;
+}
 
-export async function handleApi(request:Request, env:Env):Promise<Response>{
- const url=new URL(request.url); const ctx:Ctx={request,env,url,userId:null}; try {
+async function expectedRecipientIds(ctx:Ctx,conversation:any):Promise<string[]> {
+  const members=await all<{user_id:string}>(ctx.env.DB,"SELECT user_id FROM conversation_members WHERE conversation_id=? AND status='active'",conversation.id);
+  const ids:string[]=[];
+  for(const item of members) if(item.user_id===ctx.userId||!await isBlockedEitherWay(ctx.env.DB,ctx.userId!,item.user_id)) ids.push(item.user_id);
+  return ids.sort();
+}
+
+async function verifyEncryptedMessageSignature(sender:UserRow,conversationId:string,messageId:string,attachmentIds:string[],payload:EncryptedMessage,replyToMessageId:string|null=null):Promise<boolean> {
+  const publicKey=publicKeyFromStorage(sender.signing_public_key);
+  if(!publicKey)return false;
+  try {
+    const key=await crypto.subtle.importKey('jwk',publicKey,{name:'ECDSA',namedCurve:'P-256'},false,['verify']);
+    const signature=decodeBase64url(payload.signature);
+    return await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},key,signature,new TextEncoder().encode(unsignedMessagePayload(conversationId,messageId,sender.id,payload,attachmentIds,replyToMessageId)));
+  } catch { return false; }
+}
+
+export async function handleApi(request:Request, env:Env, executionContext?:ExecutionContext):Promise<Response>{
+ const url=new URL(request.url); const ctx:Ctx={request,env,url,userId:null,executionContext}; try {
   sameOrigin(ctx); ctx.userId=await authenticate(ctx); const path=url.pathname.replace(/\/$/,'')||'/'; const method=request.method;
   if(path==='/api/health'&&method==='GET')return security(reply({ok:true}));
   if(path==='/api/auth/me'&&method==='GET')return security(reply({user:ctx.userId?await selfUser(ctx):null}));
   if(path==='/api/auth/session'&&method==='DELETE'){if(ctx.userId){const t=readCookie(request,COOKIE);if(t)await run(env.DB,'DELETE FROM sessions WHERE token_hash=?',await hashToken(t));}return security(empty(204,{'set-cookie':clearSessionCookie(url)}));}
-  if(path==='/api/auth/register'&&method==='POST'){await limit(ctx,`register:${request.headers.get('CF-Connecting-IP')||'unknown'}`,5,600);const b=parse(registerSchema,await body(ctx));const username=normalizeUsername(b.username);if(!validateUsername(username)||!validateSparkCallUsername(b.sparkCallUsername))err(400,'INVALID_INPUT');if(await first(env.DB,'SELECT 1 FROM users WHERE username=? COLLATE NOCASE',username))err(409,'USERNAME_TAKEN');const id=newId(),token=newSessionToken(),hash=await hashPassword(b.password),th=await hashToken(token),exp=new Date(Date.now()+604800000).toISOString();const rs=await env.DB.batch([statement(env.DB,'INSERT INTO users(id,username,nickname,password_hash,sparkcall_username) VALUES(?,?,?,?,?)',id,username,b.nickname,hash,b.sparkCallUsername||null),statement(env.DB,'INSERT INTO privacy_settings(user_id) VALUES(?)',id),statement(env.DB,'INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)',th,id,exp)]);if(rs.some(x=>x.success===false))err(500,'INTERNAL_ERROR');return security(reply({user:await selfUser({...ctx,userId:id})},201,{'set-cookie':setSessionCookie(token,url)}));}
+	 if(path==='/api/auth/register'&&method==='POST'){
+    await limit(ctx,`register:${request.headers.get('CF-Connecting-IP')||'unknown'}`,5,600);
+    const b=parse(registerSchema,await body(ctx)); const username=normalizeUsername(b.username);
+    if(!validateUsername(username)||!validateSparkCallUsername(b.sparkCallUsername)||!await validPublicKeys(b.encryptionPublicKey,b.signingPublicKey))err(400,'INVALID_INPUT');
+    if(await first(env.DB,'SELECT 1 FROM users WHERE username=? COLLATE NOCASE',username))err(409,'USERNAME_TAKEN');
+    const id=newId(),token=newSessionToken(),hash=await hashPassword(b.password),th=await hashToken(token),exp=new Date(Date.now()+604800000).toISOString();
+    const rs=await env.DB.batch([
+      statement(env.DB,'INSERT INTO users(id,username,nickname,password_hash,sparkcall_username,encryption_public_key,signing_public_key) VALUES(?,?,?,?,?,?,?)',id,username,b.nickname,hash,b.sparkCallUsername||null,JSON.stringify(b.encryptionPublicKey),JSON.stringify(b.signingPublicKey)),
+      statement(env.DB,'INSERT INTO privacy_settings(user_id) VALUES(?)',id),
+      statement(env.DB,'INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)',th,id,exp),
+    ]);
+    if(rs.some(x=>x.success===false))err(500,'INTERNAL_ERROR');
+    return security(reply({user:await selfUser({...ctx,userId:id})},201,{'set-cookie':setSessionCookie(token,url)}));
+  }
   if(path==='/api/auth/login'&&method==='POST'){await limit(ctx,`login:${request.headers.get('CF-Connecting-IP')||'unknown'}`,10,600);const b=parse(z.object({username:z.string().min(1).max(64),password:z.string().min(1).max(128)}).strict(),await body(ctx));const u=await resolve(ctx,b.username);if(!await verifyPassword(b.password,u?.password_hash||''))err(401,'INVALID_CREDENTIALS');const token=newSessionToken(),th=await hashToken(token),exp=new Date(Date.now()+604800000).toISOString();await run(env.DB,'INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)',th,u!.id,exp);return security(reply({user:await selfUser({...ctx,userId:u!.id})},200,{'set-cookie':setSessionCookie(token,url)}));}
   if(!ctx.userId)err(401,'AUTH_REQUIRED');
-  if(path==='/api/me'&&method==='GET')return security(reply({user:await selfUser(ctx)}));
+	  if(path==='/api/me/webhook'&&method==='GET'){
+    const config=await first<{updated_at:string}>(env.DB,'SELECT updated_at FROM user_webhooks WHERE user_id=?',ctx.userId);
+    return security(reply({configured:Boolean(config),updatedAt:config?.updated_at||null}));
+  }
+	  if(path==='/api/me/webhook'&&method==='PUT'){
+    await limit(ctx,`webhook-config:${ctx.userId}`,5,600);
+    const b=parse(z.object({uri:z.string().trim().min(1).max(2048)}).strict(),await body(ctx));
+    const endpoint=safeWebhookUrl(b.uri);
+    if(!endpoint)err(400,'INVALID_WEBHOOK_URL');
+    await run(env.DB,"INSERT INTO user_webhooks(user_id,endpoint_url,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET endpoint_url=excluded.endpoint_url,updated_at=excluded.updated_at",ctx.userId,endpoint,now());
+    return security(reply({configured:true}));
+  }
+	  if(path==='/api/me/webhook'&&method==='DELETE'){
+    await run(env.DB,'DELETE FROM user_webhooks WHERE user_id=?',ctx.userId);
+    return security(reply({configured:false}));
+  }
+	  if(path==='/api/me'&&method==='GET')return security(reply({user:await selfUser(ctx)}));
+	  if(path==='/api/me/crypto-key'&&method==='POST'){
+    const b=parse(z.object({encryptionPublicKey:publicKeySchema,signingPublicKey:publicKeySchema}).strict(),await body(ctx));
+    if(!await validPublicKeys(b.encryptionPublicKey,b.signingPublicKey))err(400,'INVALID_INPUT');
+    const current=await first<UserRow>(env.DB,'SELECT * FROM users WHERE id=?',ctx.userId);
+    if(!current)err(401,'AUTH_REQUIRED');
+    if(current.encryption_public_key||current.signing_public_key){
+      if(current.encryption_public_key!==JSON.stringify(b.encryptionPublicKey)||current.signing_public_key!==JSON.stringify(b.signingPublicKey))err(409,'IDENTITY_ALREADY_SET');
+      return security(reply({user:await selfUser(ctx)}));
+    }
+    await run(env.DB,'UPDATE users SET encryption_public_key=?,signing_public_key=? WHERE id=? AND encryption_public_key IS NULL AND signing_public_key IS NULL',JSON.stringify(b.encryptionPublicKey),JSON.stringify(b.signingPublicKey),ctx.userId);
+    const updated=await first<UserRow>(env.DB,'SELECT * FROM users WHERE id=?',ctx.userId);
+    if(updated?.encryption_public_key!==JSON.stringify(b.encryptionPublicKey)||updated?.signing_public_key!==JSON.stringify(b.signingPublicKey))err(409,'IDENTITY_ALREADY_SET');
+    return security(reply({user:await selfUser(ctx)}));
+  }
   if(path==='/api/me'&&method==='PATCH'){const b=parse(z.object({nickname:z.string().trim().min(1).max(40).optional(),sparkCallUsername:z.string().trim().max(64).optional(),avatarMediaId:z.string().regex(/^[a-f0-9]{32}$/i).nullable().optional()}).strict(),await body(ctx));if(!Object.keys(b).length)err(400,'INVALID_INPUT');if(b.sparkCallUsername!==undefined&&!validateSparkCallUsername(b.sparkCallUsername))err(400,'INVALID_INPUT');if(b.avatarMediaId&&!(await first(env.DB,"SELECT id FROM media WHERE id=? AND owner_id=? AND purpose='avatar' AND status='ready'",b.avatarMediaId,ctx.userId)))err(400,'INVALID_AVATAR');const a:string[]=[];const v:any[]=[];if(b.nickname!==undefined){a.push('nickname=?');v.push(b.nickname)}if(b.sparkCallUsername!==undefined){a.push('sparkcall_username=?');v.push(b.sparkCallUsername||null)}if(b.avatarMediaId!==undefined){a.push('avatar_media_id=?');v.push(b.avatarMediaId)}await run(env.DB,`UPDATE users SET ${a.join(',')} WHERE id=?`,...v,ctx.userId);return security(reply({user:await selfUser(ctx)}));}
   if(path==='/api/me/privacy'&&method==='GET')return security(reply({privacy:(await selfUser(ctx)).privacy}));
   if(path==='/api/me/privacy'&&method==='PATCH'){const b=parse(privacyPatch,await body(ctx));if(!Object.keys(b).length)err(400,'INVALID_INPUT');const map:any={idVisibility:'id_visibility',idDiscoverable:'id_discoverable',nicknameVisibility:'nickname_visibility',avatarVisibility:'avatar_visibility',sparkCallVisibility:'sparkcall_visibility',presenceVisibility:'presence_visibility',friendsVisibility:'friends_visibility',directMessages:'direct_messages',friendRequests:'friend_requests',groupInvites:'group_invites'};const a:string[]=[];const v:any[]=[];for(const [k,x] of Object.entries(b)){a.push(`${map[k]}=?`);v.push(typeof x==='boolean'?Number(x):x)}await run(env.DB,`UPDATE privacy_settings SET ${a.join(',')},updated_at=? WHERE user_id=?`,...v,now(),ctx.userId);return security(reply({privacy:(await selfUser(ctx)).privacy}));}
@@ -179,7 +280,14 @@ export async function handleApi(request:Request, env:Env):Promise<Response>{
   }
   if(path==='/api/blocks'&&method==='GET'){const rows=await all<any>(env.DB,'SELECT u.username,u.nickname,b.created_at FROM blocks b JOIN users u ON u.id=b.blocked_id WHERE b.blocker_id=? ORDER BY b.created_at DESC',ctx.userId);return security(reply({blocks:rows.map(x=>({username:x.username,nickname:x.nickname,createdAt:x.created_at}))}));}
   if(path==='/api/blocks'&&method==='POST'){const b=parse(z.object({username:z.string().min(3).max(32)}).strict(),await body(ctx));const u=await resolve(ctx,b.username);if(!u||u.id===ctx.userId)err(404,'NOT_FOUND');const rs=await env.DB.batch(await blockCascade(ctx,ctx.userId,u!.id));if(rs.some(x=>x.success===false))err(500,'INTERNAL_ERROR');return security(reply({blocked:true},201));}
-  if(path.startsWith('/api/blocks/')&&method==='DELETE'){const u=await resolve(ctx,decodeURIComponent(path.slice(13)));if(!u)err(404,'NOT_FOUND');const r=await run(env.DB,'DELETE FROM blocks WHERE blocker_id=? AND blocked_id=?',ctx.userId,u.id);if(!r.meta?.changes)err(404,'NOT_FOUND');return security(empty());}
+	  if(path.startsWith('/api/blocks/')&&method==='DELETE'){
+    const u=await resolve(ctx,decodeURIComponent(path.slice(13)));if(!u)err(404,'NOT_FOUND');
+    const results=await env.DB.batch([
+      statement(env.DB,'DELETE FROM blocks WHERE blocker_id=? AND blocked_id=?',ctx.userId,u.id),
+      statement(env.DB,"UPDATE conversations SET crypto_epoch=crypto_epoch+1 WHERE kind='group' AND id IN (SELECT a.conversation_id FROM conversation_members a JOIN conversation_members b ON b.conversation_id=a.conversation_id WHERE a.user_id=? AND b.user_id=? AND a.status='active' AND b.status='active')",ctx.userId,u.id),
+    ]);
+    if(!results[0]?.meta?.changes)err(404,'NOT_FOUND');return security(empty());
+  }
   if (path === '/api/conversations' && method === 'GET') {
     const rows = await all<any>(env.DB, "SELECT c.id,c.kind,c.title,c.created_at,cm.role FROM conversations c JOIN conversation_members cm ON cm.conversation_id=c.id WHERE cm.user_id=? AND cm.status='active'", ctx.userId);
     const conversations = [];
@@ -190,8 +298,8 @@ export async function handleApi(request:Request, env:Env):Promise<Response>{
         if (!user || await isBlockedEitherWay(env.DB, ctx.userId, user.id)) continue;
         other = await userSummary(ctx, user, await getPrivacy(env.DB, user.id), true);
       }
-      const last = await first<any>(env.DB, "SELECT m.body,m.created_at FROM messages m WHERE m.conversation_id=? AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id=? AND b.blocked_id=m.sender_id) OR (b.blocker_id=m.sender_id AND b.blocked_id=?)) ORDER BY m.created_at DESC,m.id DESC LIMIT 1", conversation.id, ctx.userId, ctx.userId);
-      conversations.push({ id:conversation.id, kind:conversation.kind, title:conversation.kind==='group'?conversation.title:null, other, createdAt:conversation.created_at, lastMessageAt:last?.created_at||conversation.created_at, lastMessage:last?.body?.slice(0,160)||'' });
+      const last = await first<any>(env.DB, "SELECT m.body,m.encrypted_payload,m.created_at FROM messages m WHERE m.conversation_id=? AND m.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id=? AND b.blocked_id=m.sender_id) OR (b.blocker_id=m.sender_id AND b.blocked_id=?)) ORDER BY m.created_at DESC,m.id DESC LIMIT 1", conversation.id, ctx.userId, ctx.userId);
+      conversations.push({ id:conversation.id, kind:conversation.kind, title:conversation.kind==='group'?conversation.title:null, other, createdAt:conversation.created_at, lastMessageAt:last?.created_at||conversation.created_at, lastMessage:last?.encrypted_payload?'':last?.body?.slice(0,160)||'', lastMessageEncrypted:Boolean(last?.encrypted_payload) });
     }
     conversations.sort((a, b) => b.lastMessageAt.localeCompare(a.lastMessageAt) || b.createdAt.localeCompare(a.createdAt));
     return security(reply({ conversations }));
@@ -238,8 +346,11 @@ export async function handleApi(request:Request, env:Env):Promise<Response>{
   if (groupLeavePath && method === 'POST') {
     const conversation = await member(ctx, groupLeavePath[1]);
     if (conversation.kind !== 'group') err(404, 'NOT_FOUND');
-    const result = await run(env.DB, "UPDATE conversation_members SET status='left',joined_at=NULL WHERE conversation_id=? AND user_id=? AND status='active' AND role='member'", conversation.id, ctx.userId);
-    if (!result.meta?.changes) {
+    const results = await env.DB.batch([
+      statement(env.DB, "UPDATE conversation_members SET status='left',joined_at=NULL WHERE conversation_id=? AND user_id=? AND status='active' AND role='member'", conversation.id, ctx.userId),
+      statement(env.DB, "UPDATE conversations SET crypto_epoch=crypto_epoch+1 WHERE id=? AND kind='group' AND EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=? AND user_id=? AND status='left')", conversation.id, conversation.id, ctx.userId),
+    ]);
+    if (!results[0]?.meta?.changes) {
       const owner = await first(env.DB, "SELECT 1 FROM conversation_members WHERE conversation_id=? AND user_id=? AND status='active' AND role='owner'", conversation.id, ctx.userId);
       if (owner) err(409, 'OWNER_CANNOT_LEAVE');
       err(404, 'NOT_FOUND');
@@ -256,8 +367,11 @@ export async function handleApi(request:Request, env:Env):Promise<Response>{
     try { username = decodeURIComponent(groupRemovePath[2]); } catch { err(400, 'INVALID_INPUT'); }
     const target = await resolve(ctx, username!);
     if (!target || target.id === ctx.userId) err(404, 'NOT_FOUND');
-    const result = await run(env.DB, "UPDATE conversation_members SET status='left',joined_at=NULL WHERE conversation_id=? AND user_id=? AND status='active' AND role='member'", conversation.id, target.id);
-    if (!result.meta?.changes) err(404, 'NOT_FOUND');
+    const results = await env.DB.batch([
+      statement(env.DB, "UPDATE conversation_members SET status='left',joined_at=NULL WHERE conversation_id=? AND user_id=? AND status='active' AND role='member'", conversation.id, target.id),
+      statement(env.DB, "UPDATE conversations SET crypto_epoch=crypto_epoch+1 WHERE id=? AND kind='group' AND EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=? AND user_id=? AND status='left')", conversation.id, conversation.id, target.id),
+    ]);
+    if (!results[0]?.meta?.changes) err(404, 'NOT_FOUND');
     return security(reply({ removed:true }));
   }
 
@@ -345,19 +459,168 @@ export async function handleApi(request:Request, env:Env):Promise<Response>{
       const results = await env.DB.batch([
         statement(env.DB, "UPDATE group_invites SET status=?,updated_at=? WHERE id=? AND invitee_id=? AND status='pending' AND (?=0 OR (EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=? AND user_id=? AND status='invited') AND EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=? AND user_id=? AND status='active')))", accept ? 'accepted' : 'declined', timestamp, invite!.id, ctx.userId, accept ? 1 : 0, invite!.conversation_id, ctx.userId, invite!.conversation_id, invite!.inviter_id),
         statement(env.DB, "UPDATE conversation_members SET status=?,joined_at=? WHERE conversation_id=? AND user_id=? AND status='invited' AND EXISTS (SELECT 1 FROM group_invites WHERE id=? AND status=?)", accept ? 'active' : 'left', accept ? timestamp : null, invite!.conversation_id, ctx.userId, invite!.id, accept ? 'accepted' : 'declined'),
+        statement(env.DB, "UPDATE conversations SET crypto_epoch=crypto_epoch+1 WHERE id=? AND ?=1 AND EXISTS (SELECT 1 FROM group_invites WHERE id=? AND status='accepted') AND EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=? AND user_id=? AND status='active')", invite!.conversation_id, accept ? 1 : 0, invite!.id, invite!.conversation_id, ctx.userId),
       ]);
       if (!results[0]?.meta?.changes) err(404, 'NOT_FOUND');
       if (accept && !results[1]?.meta?.changes) err(409, 'INVITE_EXPIRED');
+      if (accept && !results[2]?.meta?.changes) err(409, 'INVITE_EXPIRED');
     } catch (error) {
       if (isConstraintError(error) && /member limit/i.test(error instanceof Error ? error.message : String(error))) err(409, 'GROUP_LIMIT');
       throw error;
     }
     return security(reply({ status: accept ? 'accepted' : 'declined', conversationId: accept ? invite!.conversation_id : null }));
   }
-  const msg=path.match(/^\/api\/conversations\/([^/]+)\/messages$/);if(msg){const c=await member(ctx,msg[1]);if(c.kind==='direct'){const o=await first<any>(env.DB,"SELECT user_id FROM conversation_members WHERE conversation_id=? AND user_id<>? AND status='active'",c.id,ctx.userId);if(!o||await isBlockedEitherWay(env.DB,ctx.userId,o.user_id))err(404,'NOT_FOUND');}if(method==='GET'){let rows=await all<any>(env.DB,'SELECT m.id,m.body,m.created_at,m.sender_id FROM messages m WHERE m.conversation_id=? ORDER BY m.created_at DESC,m.id DESC LIMIT 100',c.id);rows=rows.reverse();const messages=[];for(const m of rows){if(c.kind==='group'&&await isBlockedEitherWay(env.DB,ctx.userId,m.sender_id))continue;const u=await first<UserRow>(env.DB,'SELECT * FROM users WHERE id=?',m.sender_id);const s=await await userSummary(ctx,u!,await getPrivacy(env.DB,u!.id));messages.push({id:m.id,body:m.body,createdAt:m.created_at,isMine:m.sender_id===ctx.userId,sender:{username:s.username,nickname:s.nickname,avatarUrl:s.avatarUrl}})}return security(reply({messages}));}if(method==='POST'){if(c.kind==='direct'){const otherId=(await first<{user_id:string}>(env.DB,"SELECT user_id FROM conversation_members WHERE conversation_id=? AND user_id<>? AND status='active'",c.id,ctx.userId))?.user_id;if(!otherId||!await canSendDirectMessage(env.DB,ctx.userId,otherId))err(403,'MESSAGE_NOT_ALLOWED')}await limit(ctx,`message:${ctx.userId}`,120,60);const b=parse(z.object({body:z.string().max(10000)}).strict(),await body(ctx));if(!b.body.trim())err(400,'INVALID_INPUT');const refs=extractFileReferences(b.body),ids=[...new Set(refs.map(x=>x.mediaId).filter((x):x is string=>Boolean(x)))];for(const id of ids)if(!await first(env.DB,"SELECT id FROM media WHERE id=? AND owner_id=? AND purpose='attachment' AND status='ready'",id,ctx.userId))err(400,'INVALID_FILE_REFERENCE');const mid=newId(),t=now(),ss=[statement(env.DB,'INSERT INTO messages(id,conversation_id,sender_id,body) VALUES(?,?,?,?)',mid,c.id,ctx.userId,b.body),...ids.map(x=>statement(env.DB,'INSERT INTO message_media(message_id,media_id) VALUES(?,?)',mid,x))];const rs=await env.DB.batch(ss);if(rs.some(x=>x.success===false))err(500,'INTERNAL_ERROR');return security(reply({messageId:mid,createdAt:t},201));}}
+	  const keysPath=path.match(/^\/api\/conversations\/([^/]+)\/keys$/);
+  if(keysPath&&method==='GET'){
+    const c=await member(ctx,keysPath[1]);
+    if(c.kind==='direct'){
+      const other=await first<{user_id:string}>(env.DB,"SELECT user_id FROM conversation_members WHERE conversation_id=? AND user_id<>? AND status='active'",c.id,ctx.userId);
+      if(!other||await isBlockedEitherWay(env.DB,ctx.userId!,other.user_id))err(404,'NOT_FOUND');
+    }
+    const rows=await all<UserRow>(env.DB,"SELECT u.* FROM conversation_members cm JOIN users u ON u.id=cm.user_id WHERE cm.conversation_id=? AND cm.status='active' ORDER BY u.id",c.id);
+    const members=[];
+    for(const user of rows){
+      if(user.id!==ctx.userId&&await isBlockedEitherWay(env.DB,ctx.userId!,user.id))continue;
+      const encryptionPublicKey=publicKeyFromStorage(user.encryption_public_key);
+      const signingPublicKey=publicKeyFromStorage(user.signing_public_key);
+      if(!encryptionPublicKey||!signingPublicKey)err(409,'E2EE_SETUP_REQUIRED');
+      const summary=await userSummary(ctx,user,await getPrivacy(env.DB,user.id));
+      members.push({userId:user.id,encryptionPublicKey,signingPublicKey,label:summary.nickname||summary.username||''});
+    }
+    return security(reply({epoch:c.kind==='group'?c.crypto_epoch:0,members}));
+  }
+	  const messageItem=path.match(/^\/api\/conversations\/([^/]+)\/messages\/([a-f0-9]{32})$/);
+	  if(messageItem&&(method==='PUT'||method==='DELETE')){
+    const c=await member(ctx,messageItem[1]);
+    if(c.kind==='direct'){
+      const other=await first<{user_id:string}>(env.DB,"SELECT user_id FROM conversation_members WHERE conversation_id=? AND user_id<>? AND status='active'",c.id,ctx.userId);
+      if(!other||await isBlockedEitherWay(env.DB,ctx.userId!,other.user_id))err(404,'NOT_FOUND');
+    }
+    const existing=await first<{sender_id:string;reply_to_message_id:string|null;deleted_at:string|null}>(env.DB,'SELECT sender_id,reply_to_message_id,deleted_at FROM messages WHERE id=? AND conversation_id=?',messageItem[2],c.id);
+    if(!existing||existing.sender_id!==ctx.userId||existing.deleted_at)err(404,'MESSAGE_NOT_FOUND');
+    if(method==='DELETE'){
+      await limit(ctx,`message-delete:${ctx.userId}`,30,60);
+      const deletedAt=now();
+      const results=await env.DB.batch([
+        statement(env.DB,"UPDATE messages SET body='',encrypted_payload=NULL,deleted_at=? WHERE id=? AND conversation_id=? AND sender_id=? AND deleted_at IS NULL",deletedAt,messageItem[2],c.id,ctx.userId),
+        statement(env.DB,'DELETE FROM message_media WHERE message_id=? AND EXISTS (SELECT 1 FROM messages WHERE id=? AND deleted_at=?)',messageItem[2],messageItem[2],deletedAt),
+        statement(env.DB,'DELETE FROM message_reactions WHERE message_id=? AND EXISTS (SELECT 1 FROM messages WHERE id=? AND deleted_at=?)',messageItem[2],messageItem[2],deletedAt),
+      ]);
+      if(!results[0]?.meta?.changes)err(404,'MESSAGE_NOT_FOUND');
+      return security(reply({messageId:messageItem[2],deletedAt}));
+    }
+    await limit(ctx,`message-edit:${ctx.userId}`,30,60);
+    const b=parse(encryptedMessageSchema,await body(ctx));
+    if(b.messageId!==messageItem[2]||b.replyToMessageId!==(existing.reply_to_message_id||null))err(400,'INVALID_INPUT');
+    if(new Set(b.attachmentIds).size!==b.attachmentIds.length||new Set(b.encryptedPayload.recipients.map((entry)=>entry.userId)).size!==b.encryptedPayload.recipients.length)err(400,'INVALID_INPUT');
+    const epoch=c.kind==='group'?c.crypto_epoch:0;
+    if(b.encryptedPayload.epoch!==epoch)err(409,'KEY_EPOCH_CHANGED');
+    const expected=await expectedRecipientIds(ctx,c);
+    const supplied=b.encryptedPayload.recipients.map((entry)=>entry.userId).sort();
+    if(expected.length!==supplied.length||expected.some((id,index)=>id!==supplied[index]))err(409,'KEY_EPOCH_CHANGED');
+    const recipientKeys=await all<{id:string;encryption_public_key:string|null;signing_public_key:string|null}>(env.DB,`SELECT id,encryption_public_key,signing_public_key FROM users WHERE id IN (${expected.map(()=>'?').join(',')})`,...expected);
+    if(recipientKeys.length!==expected.length||recipientKeys.some((user)=>!publicKeyFromStorage(user.encryption_public_key)||!publicKeyFromStorage(user.signing_public_key)))err(409,'E2EE_SETUP_REQUIRED');
+    for(const recipient of b.encryptedPayload.recipients){try{await crypto.subtle.importKey('jwk',recipient.ephemeralPublicKey,{name:'ECDH',namedCurve:'P-256'},false,[]);}catch{err(400,'INVALID_INPUT');}}
+    for(const id of b.attachmentIds)if(!await first(env.DB,"SELECT id FROM media WHERE id=? AND owner_id=? AND purpose='attachment' AND status='ready' AND upload_state='ready'",id,ctx.userId))err(400,'INVALID_FILE_REFERENCE');
+    const sender=await first<UserRow>(env.DB,'SELECT * FROM users WHERE id=?',ctx.userId);
+    if(!sender?.signing_public_key)err(409,'E2EE_SETUP_REQUIRED');
+    if(!await verifyEncryptedMessageSignature(sender,c.id,b.messageId,b.attachmentIds,b.encryptedPayload,b.replyToMessageId))err(400,'INVALID_MESSAGE_SIGNATURE');
+    const editedAt=now();
+    const results=await env.DB.batch([
+      statement(env.DB,"UPDATE messages SET body='',encrypted_payload=?,edited_at=? WHERE id=? AND conversation_id=? AND sender_id=? AND deleted_at IS NULL AND reply_to_message_id IS ? AND EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=? AND user_id=? AND status='active') AND EXISTS (SELECT 1 FROM conversations WHERE id=? AND crypto_epoch=?)",JSON.stringify(b.encryptedPayload),editedAt,b.messageId,c.id,ctx.userId,existing.reply_to_message_id,c.id,ctx.userId,c.id,epoch),
+      statement(env.DB,'DELETE FROM message_media WHERE message_id=? AND EXISTS (SELECT 1 FROM messages WHERE id=? AND sender_id=? AND edited_at=?)',b.messageId,b.messageId,ctx.userId,editedAt),
+      ...b.attachmentIds.map((id)=>statement(env.DB,'INSERT INTO message_media(message_id,media_id) SELECT ?,? WHERE EXISTS (SELECT 1 FROM messages WHERE id=? AND sender_id=? AND edited_at=?)',b.messageId,id,b.messageId,ctx.userId,editedAt)),
+    ]);
+    if(!results[0]?.meta?.changes)err(409,'KEY_EPOCH_CHANGED');
+    if(results.some((result)=>result.success===false))err(500,'INTERNAL_ERROR');
+    return security(reply({messageId:b.messageId,editedAt}));
+  }
+	  const reactionPath=path.match(/^\/api\/conversations\/([^/]+)\/messages\/([a-f0-9]{32})\/reactions$/);
+	  if(reactionPath&&(method==='POST'||method==='DELETE')){
+    const c=await member(ctx,reactionPath[1]);
+    if(c.kind==='direct'){
+      const other=await first<{user_id:string}>(env.DB,"SELECT user_id FROM conversation_members WHERE conversation_id=? AND user_id<>? AND status='active'",c.id,ctx.userId);
+      if(!other||await isBlockedEitherWay(env.DB,ctx.userId!,other.user_id))err(404,'NOT_FOUND');
+    }
+    const message=await first<{sender_id:string}>(env.DB,'SELECT sender_id FROM messages WHERE id=? AND conversation_id=? AND deleted_at IS NULL',reactionPath[2],c.id);
+    if(!message||(c.kind==='group'&&await isBlockedEitherWay(env.DB,ctx.userId!,message.sender_id)))err(404,'MESSAGE_NOT_FOUND');
+    const b=parse(z.object({emoji:z.enum(['👍','❤️','😂','😮','😢','🎉'])}).strict(),await body(ctx));
+    await limit(ctx,`reaction:${ctx.userId}`,120,60);
+    if(method==='POST')await run(env.DB,'INSERT OR IGNORE INTO message_reactions(message_id,user_id,emoji) SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM messages WHERE id=? AND conversation_id=? AND deleted_at IS NULL)',reactionPath[2],ctx.userId,b.emoji,reactionPath[2],c.id);
+    else await run(env.DB,'DELETE FROM message_reactions WHERE message_id=? AND user_id=? AND emoji=?',reactionPath[2],ctx.userId,b.emoji);
+    return security(reply({messageId:reactionPath[2],emoji:b.emoji,reacted:method==='POST'}));
+  }
+	  const msg=path.match(/^\/api\/conversations\/([^/]+)\/messages$/);
+  if(msg){
+    const c=await member(ctx,msg[1]);
+    if(c.kind==='direct'){
+      const other=await first<{user_id:string}>(env.DB,"SELECT user_id FROM conversation_members WHERE conversation_id=? AND user_id<>? AND status='active'",c.id,ctx.userId);
+      if(!other||await isBlockedEitherWay(env.DB,ctx.userId!,other.user_id))err(404,'NOT_FOUND');
+    }
+    if(method==='GET'){
+      let rows=await all<any>(env.DB,'SELECT m.id,m.body,m.encrypted_payload,m.created_at,m.sender_id,m.reply_to_message_id,m.edited_at,m.deleted_at FROM messages m WHERE m.conversation_id=? ORDER BY m.created_at DESC,m.id DESC LIMIT 100',c.id);
+      rows=rows.reverse(); const messages=[];
+      for(const m of rows){
+        if(c.kind==='group'&&await isBlockedEitherWay(env.DB,ctx.userId!,m.sender_id))continue;
+        const sender=await first<UserRow>(env.DB,'SELECT * FROM users WHERE id=?',m.sender_id);
+        if(!sender)continue;
+        const summary=await userSummary(ctx,sender,await getPrivacy(env.DB,sender.id));
+        const refs=await all<{media_id:string}>(env.DB,'SELECT media_id FROM message_media WHERE message_id=? ORDER BY media_id',m.id);
+        let encryptedPayload:EncryptedMessage|null=null;
+        if(m.encrypted_payload){try{encryptedPayload=JSON.parse(m.encrypted_payload) as EncryptedMessage;}catch{encryptedPayload=null;}}
+        const reactions=await all<{emoji:string;count:number;reacted_by_me:number}>(env.DB,'SELECT emoji,COUNT(*) AS count,MAX(CASE WHEN user_id=? THEN 1 ELSE 0 END) AS reacted_by_me FROM message_reactions WHERE message_id=? GROUP BY emoji ORDER BY emoji',ctx.userId,m.id);
+        messages.push({id:m.id,body:m.deleted_at?'':encryptedPayload?'':m.body,encryptedPayload:m.deleted_at?null:encryptedPayload,attachmentIds:m.deleted_at?[]:refs.map((ref)=>ref.media_id),createdAt:m.created_at,isMine:m.sender_id===ctx.userId,senderUserId:m.sender_id,sender:{username:summary.username,nickname:summary.nickname,avatarUrl:summary.avatarUrl},replyToMessageId:m.reply_to_message_id||null,editedAt:m.edited_at||null,deletedAt:m.deleted_at||null,reactions:reactions.map((reaction)=>({emoji:reaction.emoji,count:reaction.count,reactedByMe:Boolean(reaction.reacted_by_me)}))});
+      }
+      return security(reply({messages}));
+    }
+    if(method==='POST'){
+      if(c.kind==='direct'){
+        const otherId=(await first<{user_id:string}>(env.DB,"SELECT user_id FROM conversation_members WHERE conversation_id=? AND user_id<>? AND status='active'",c.id,ctx.userId))?.user_id;
+        if(!otherId||!await canSendDirectMessage(env.DB,ctx.userId!,otherId))err(403,'MESSAGE_NOT_ALLOWED');
+      }
+      await limit(ctx,`message:${ctx.userId}`,120,60);
+      const b=parse(encryptedMessageSchema,await body(ctx));
+      const existing=await first<{conversation_id:string;sender_id:string;encrypted_payload:string|null;reply_to_message_id:string|null;created_at:string}>(env.DB,'SELECT conversation_id,sender_id,encrypted_payload,reply_to_message_id,created_at FROM messages WHERE id=?',b.messageId);
+      if(existing){
+        if(existing.conversation_id!==c.id||existing.sender_id!==ctx.userId||existing.encrypted_payload!==JSON.stringify(b.encryptedPayload)||(existing.reply_to_message_id||null)!==b.replyToMessageId)err(409,'MESSAGE_ID_CONFLICT');
+        const refs=await all<{media_id:string}>(env.DB,'SELECT media_id FROM message_media WHERE message_id=? ORDER BY media_id',b.messageId);
+        const storedIds=refs.map((ref)=>ref.media_id).sort();const requestedIds=[...b.attachmentIds].sort();
+        if(storedIds.length!==requestedIds.length||storedIds.some((id,index)=>id!==requestedIds[index]))err(409,'MESSAGE_ID_CONFLICT');
+        return security(reply({messageId:b.messageId,createdAt:existing.created_at},200));
+      }
+      if(new Set(b.attachmentIds).size!==b.attachmentIds.length||new Set(b.encryptedPayload.recipients.map((entry)=>entry.userId)).size!==b.encryptedPayload.recipients.length)err(400,'INVALID_INPUT');
+      if(b.encryptedPayload.epoch!==(c.kind==='group'?c.crypto_epoch:0))err(409,'KEY_EPOCH_CHANGED');
+      const expected=await expectedRecipientIds(ctx,c);
+      const supplied=b.encryptedPayload.recipients.map((entry)=>entry.userId).sort();
+      if(expected.length!==supplied.length||expected.some((id,index)=>id!==supplied[index]))err(409,'KEY_EPOCH_CHANGED');
+      const recipientKeys=await all<{id:string;encryption_public_key:string|null;signing_public_key:string|null}>(env.DB,`SELECT id,encryption_public_key,signing_public_key FROM users WHERE id IN (${expected.map(()=>'?').join(',')})`,...expected);
+      if(recipientKeys.length!==expected.length||recipientKeys.some((user)=>!publicKeyFromStorage(user.encryption_public_key)||!publicKeyFromStorage(user.signing_public_key)))err(409,'E2EE_SETUP_REQUIRED');
+      for(const recipient of b.encryptedPayload.recipients){
+        try{await crypto.subtle.importKey('jwk',recipient.ephemeralPublicKey,{name:'ECDH',namedCurve:'P-256'},false,[]);}catch{err(400,'INVALID_INPUT');}
+      }
+      if(b.replyToMessageId&&!await first(env.DB,'SELECT id FROM messages WHERE id=? AND conversation_id=? AND deleted_at IS NULL',b.replyToMessageId,c.id))err(404,'MESSAGE_NOT_FOUND');
+      for(const id of b.attachmentIds)if(!await first(env.DB,"SELECT id FROM media WHERE id=? AND owner_id=? AND purpose='attachment' AND status='ready' AND upload_state='ready'",id,ctx.userId))err(400,'INVALID_FILE_REFERENCE');
+      const sender=await first<UserRow>(env.DB,'SELECT * FROM users WHERE id=?',ctx.userId);
+      if(!sender?.signing_public_key)err(409,'E2EE_SETUP_REQUIRED');
+      if(!await verifyEncryptedMessageSignature(sender,c.id,b.messageId,b.attachmentIds,b.encryptedPayload,b.replyToMessageId))err(400,'INVALID_MESSAGE_SIGNATURE');
+      const serialized=JSON.stringify(b.encryptedPayload);
+      const statements=[
+        statement(env.DB,"INSERT INTO messages(id,conversation_id,sender_id,body,encrypted_payload,reply_to_message_id) SELECT ?,?,?, '', ?,? WHERE EXISTS (SELECT 1 FROM conversations WHERE id=? AND crypto_epoch=?) AND EXISTS (SELECT 1 FROM conversation_members WHERE conversation_id=? AND user_id=? AND status='active') AND (? IS NULL OR EXISTS (SELECT 1 FROM messages target WHERE target.id=? AND target.conversation_id=? AND target.deleted_at IS NULL))",b.messageId,c.id,ctx.userId,serialized,b.replyToMessageId,c.id,c.kind==='group'?c.crypto_epoch:0,c.id,ctx.userId,b.replyToMessageId,b.replyToMessageId,c.id),
+        ...b.attachmentIds.map((id)=>statement(env.DB,'INSERT INTO message_media(message_id,media_id) SELECT ?,? WHERE EXISTS (SELECT 1 FROM messages WHERE id=?)',b.messageId,id,b.messageId)),
+      ];
+      const results=await env.DB.batch(statements);
+      if(!results[0]?.meta?.changes)err(409,'KEY_EPOCH_CHANGED');
+      if(results.some((result)=>result.success===false))err(500,'INTERNAL_ERROR');
+      try {
+        const notificationWork=emitReceivedMessageWebhooks(ctx,expected,c.id,b.messageId,sender).catch(()=>undefined);
+        ctx.executionContext?.waitUntil(notificationWork);
+      } catch { /* notification preparation or delivery never changes the saved message result */ }
+      return security(reply({messageId:b.messageId,createdAt:now()},201));
+    }
+  }
   if (path === '/api/media' && method === 'POST') {
     await limit(ctx, `media:${ctx.userId}`, 30, 60);
-    const maxBodyBytes = MAX_ATTACHMENT + 64 * 1024;
+    const maxBodyBytes = MAX_ATTACHMENT + 16 + 64 * 1024;
     const declaredLength = Number(request.headers.get('content-length') || 0);
     if (declaredLength > maxBodyBytes) err(413, 'FILE_TOO_LARGE');
     const rawBody = await readBoundedBody(request, maxBodyBytes);
@@ -375,7 +638,7 @@ export async function handleApi(request:Request, env:Env):Promise<Response>{
     if (requestedPurpose !== 'attachment' && requestedPurpose !== 'avatar') err(400, 'INVALID_INPUT');
     if (requestedMediaId !== undefined && (typeof requestedMediaId !== 'string' || !/^[a-f0-9]{32}$/i.test(requestedMediaId))) err(400, 'INVALID_INPUT');
     const purposeType = requestedPurpose as 'attachment' | 'avatar';
-    const maxSize = purposeType === 'avatar' ? MAX_AVATAR : MAX_ATTACHMENT;
+    const maxSize = purposeType === 'avatar' ? MAX_AVATAR : MAX_ATTACHMENT + 16;
     if (file.size <= 0 || file.size > maxSize) err(413, 'FILE_TOO_LARGE');
     const bytes = new Uint8Array(await file.arrayBuffer());
     const imageMime = purposeType === 'avatar' ? detectImageMime(bytes) : null;

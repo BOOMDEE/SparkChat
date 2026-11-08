@@ -1,10 +1,16 @@
-import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { env } from 'cloudflare:workers';
 import schema from '../migrations/0001_init.sql?raw';
 import uploadStateMigration from '../migrations/0002_media_upload_state.sql?raw';
+import e2eeMigration from '../migrations/0003_end_to_end_encryption.sql?raw';
+import webhookMigration from '../migrations/0004_webhooks.sql?raw';
+import messageInteractionsMigration from '../migrations/0005_message_interactions.sql?raw';
 import workerEntry from '../src/worker.js';
 import type { D1Database, Env, R2Bucket } from '../src/worker/platform.js';
 import { t } from '../src/client/i18n.js';
+import { createIdentity, decryptAttachment, encryptAttachment, openMessageForUser, sealMessage, type LocalIdentity } from '../src/client/e2ee.js';
+import type { ConversationKeys, SelfUser } from '../src/client/types.js';
+import type { EncryptedMessage } from '../src/shared/e2ee.js';
 
 const origin = 'https://sparkchat.test';
 const runtimeEnv = env as unknown as Env;
@@ -12,10 +18,11 @@ const db = runtimeEnv.DB as unknown as D1Database;
 const worker = { fetch: (request: Request) => workerEntry.fetch(request, runtimeEnv) };
 let registrationSequence = 1;
 let legacyMediaMigrationPreserved = false;
+const identities = new WeakMap<Client, LocalIdentity>();
 
 class Client {
   cookie = '';
-  constructor(private readonly clientEnv: Env = runtimeEnv) {}
+  constructor(private readonly clientEnv: Env = runtimeEnv,private readonly executionContext?:ExecutionContext) {}
 
   async request(path: string, init: RequestInit = {}): Promise<Response> {
     const headers = new Headers(init.headers);
@@ -25,7 +32,7 @@ class Client {
       headers.set('X-SparkChat-Request', '1');
     }
     if (this.cookie) headers.set('Cookie', this.cookie);
-    const response = await workerEntry.fetch(new Request(new URL(path, origin), { ...init, method, headers }), this.clientEnv);
+    const response = await workerEntry.fetch(new Request(new URL(path, origin), { ...init, method, headers }), this.clientEnv,this.executionContext);
     const setCookie = response.headers.get('set-cookie');
     if (setCookie) this.cookie = setCookie.split(';', 1)[0];
     return response;
@@ -55,16 +62,37 @@ class Client {
   }
 }
 
-async function register(username: string): Promise<Client> {
-  const client = new Client();
+async function register(username: string, clientEnv:Env=runtimeEnv,executionContext?:ExecutionContext): Promise<Client> {
+  const client = new Client(clientEnv,executionContext);
+  const identity=await createIdentity(username);
   const response = await client.post('/api/auth/register', {
     username,
     nickname: `Name ${username}`,
     password: 'correct-horse-battery-staple',
     sparkCallUsername: `${username}.call`,
+    encryptionPublicKey:identity.encryptionPublicKey,
+    signingPublicKey:identity.signingPublicKey,
   });
   expect(response.status).toBe(201);
+  identities.set(client,identity);
   return client;
+}
+
+async function account(client:Client):Promise<SelfUser>{ return (await client.get('/api/me').then((response)=>response.json()) as {user:SelfUser}).user; }
+
+async function sendEncryptedMessage(client:Client,conversationId:string,plaintext:string,attachmentIds:string[]=[],replyToMessageId:string|null=null):Promise<Response>{
+  const identity=identities.get(client);if(!identity)throw new Error('Missing test identity');
+  const [user,keys]=await Promise.all([account(client),client.get(`/api/conversations/${conversationId}/keys`).then((response)=>response.json() as Promise<ConversationKeys>)]);
+  const messageId=crypto.randomUUID().replaceAll('-','').toLowerCase();
+  const encryptedPayload=await sealMessage(identity,user.cryptoUserId,conversationId,keys.epoch,messageId,plaintext,attachmentIds,keys.members,replyToMessageId);
+  return client.post(`/api/conversations/${conversationId}/messages`,{messageId,encryptedPayload,attachmentIds,replyToMessageId});
+}
+
+async function decryptTestMessage(client:Client,conversationId:string,message:{id:string;senderUserId:string;attachmentIds:string[];encryptedPayload:NonNullable<import('../src/client/types.js').ChatMessage['encryptedPayload']>;replyToMessageId?:string|null}):Promise<string>{
+  const identity=identities.get(client);if(!identity)throw new Error('Missing test identity');
+  const [user,keys]=await Promise.all([account(client),client.get(`/api/conversations/${conversationId}/keys`).then((response)=>response.json() as Promise<ConversationKeys>)]);
+  const sender=keys.members.find((member)=>member.userId===message.senderUserId);if(!sender)throw new Error('Missing sender key');
+  return openMessageForUser(identity,user.cryptoUserId,conversationId,message.id,message.senderUserId,sender.signingPublicKey,message.attachmentIds,message.encryptedPayload,message.replyToMessageId||null);
 }
 
 async function becomeFriends(a: Client, b: Client, username: string) {
@@ -87,13 +115,16 @@ beforeAll(async () => {
   await db.prepare("INSERT INTO media(id,owner_id,purpose,original_name,mime_type,size_bytes,object_key,status) VALUES(?,?,'attachment','legacy.txt','application/octet-stream',1,'media/legacy-migration','ready')")
     .bind(legacyMediaId, legacyUserId).run();
   await db.prepare(uploadStateMigration).run();
+  await db.batch(e2eeMigration.split(';').map((sql)=>sql.trim()).filter(Boolean).map((sql)=>db.prepare(sql)));
+  await db.batch(webhookMigration.split(';').map((sql)=>sql.trim()).filter(Boolean).map((sql)=>db.prepare(sql)));
+  await db.batch(messageInteractionsMigration.split(';').map((sql)=>sql.trim()).filter(Boolean).map((sql)=>db.prepare(sql)));
   const migrated = await db.prepare('SELECT upload_state FROM media WHERE id=?').bind(legacyMediaId).first<{ upload_state: string }>();
   legacyMediaMigrationPreserved = migrated?.upload_state === 'ready';
   await db.prepare('DELETE FROM media WHERE id=?').bind(legacyMediaId).run();
   await db.prepare('DELETE FROM users WHERE id=?').bind(legacyUserId).run();
 });
 
-it('applies the forward media migration without losing existing D1 rows', () => {
+it('applies forward media and E2EE migrations without losing existing D1 rows', () => {
   expect(legacyMediaMigrationPreserved).toBe(true);
 });
 
@@ -127,10 +158,101 @@ describe('SparkChat on Cloudflare Workers', () => {
     expect(missing.status).toBe(401);
   });
 
+  it('stores user-selected public HTTPS Webhook URIs without returning the secret URI', async () => {
+    const client=await register('hook_user');
+    const uri='https://hooks.example.net/services/secret-token';
+    const saved=await client.request('/api/me/webhook',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({uri})});
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toEqual({configured:true});
+    const status=await client.get('/api/me/webhook');
+    const statusText=await status.text();
+    expect(JSON.parse(statusText)).toMatchObject({configured:true});
+    expect(statusText).not.toContain(uri);
+    const stored=await db.prepare('SELECT endpoint_url FROM user_webhooks WHERE user_id=(SELECT id FROM users WHERE username=?)').bind('hook_user').first<{endpoint_url:string}>();
+    expect(stored?.endpoint_url).toBe(uri);
+    const denied=await client.request('/api/me/webhook',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({uri:'https://127.0.0.1/internal'})});
+    expect(denied.status).toBe(400);
+    expect((await denied.json() as {error:string}).error).toBe('INVALID_WEBHOOK_URL');
+    expect((await client.delete('/api/me/webhook')).status).toBe(200);
+    expect(await (await client.get('/api/me/webhook')).json()).toMatchObject({configured:false});
+  });
+
+  it('notifies only message recipients with a sender label and conversation link, never plaintext', async () => {
+    const deliveries:Array<{url:string;init:RequestInit}> = [];
+    const pending:Promise<unknown>[]=[];
+    const executionContext={waitUntil:(promise:Promise<unknown>)=>pending.push(promise)} as unknown as ExecutionContext;
+    vi.stubGlobal('fetch',async (url:string,init:RequestInit)=>{deliveries.push({url,init});return new Response(null,{status:204});});
+    try{
+      const sender=await register('notify_sender',runtimeEnv,executionContext);
+      const recipient=await register('notify_receiver',runtimeEnv,executionContext);
+      await becomeFriends(sender,recipient,'notify_receiver');
+      const configured=await recipient.request('/api/me/webhook',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({uri:'https://hooks.example.net/services/private-token'})});
+      expect(configured.status).toBe(200);
+      const conversation=await sender.post('/api/conversations/direct',{username:'notify_receiver'});
+      expect(conversation.status).toBe(201);
+      const conversationId=(await conversation.json() as {conversationId:string}).conversationId;
+      const sent=await sendEncryptedMessage(sender,conversationId,'THIS MESSAGE BODY MUST NEVER REACH THE WEBHOOK');
+      expect(sent.status).toBe(201);
+      await Promise.all(pending);
+      expect(deliveries).toHaveLength(1);
+      expect(deliveries[0]?.url).toBe('https://hooks.example.net/services/private-token');
+      const payload=JSON.parse(String(deliveries[0]?.init.body));
+      expect(payload.type).toBe('message.received');
+      expect(payload.senderName).toBe('notify_sender');
+      expect(payload.notification.body).toBe('你收到了来自notify_sender的新消息。点击链接查看');
+      expect(payload.notification.actionUrl).toBe(`https://sparkchat.test/?conversation=${conversationId}`);
+      expect(payload).not.toHaveProperty('body');
+      expect(JSON.stringify(payload)).not.toContain('THIS MESSAGE BODY MUST NEVER REACH THE WEBHOOK');
+      expect(payload).not.toHaveProperty('encryptedPayload');
+    }finally{vi.unstubAllGlobals();}
+  });
+
+  it('keeps a stored message successful when webhook privacy lookup fails', async () => {
+    const pending:Promise<unknown>[]=[];
+    const executionContext={waitUntil:(promise:Promise<unknown>)=>pending.push(promise)} as unknown as ExecutionContext;
+    const sender=await register('notify_failure_sender',runtimeEnv,executionContext);
+    const recipient=await register('notify_failure_receiver',runtimeEnv,executionContext);
+    await becomeFriends(sender,recipient,'notify_failure_receiver');
+    await recipient.request('/api/me/webhook',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({uri:'https://hooks.example.net/notify-failure'})});
+    const conversation=await sender.post('/api/conversations/direct',{username:'notify_failure_receiver'});
+    const conversationId=(await conversation.json() as {conversationId:string}).conversationId;
+    const identity=identities.get(sender)!;
+    const [user,keys]=await Promise.all([account(sender),sender.get(`/api/conversations/${conversationId}/keys`).then((response)=>response.json() as Promise<ConversationKeys>)]);
+    const messageId=crypto.randomUUID().replaceAll('-','').toLowerCase();
+    const encryptedPayload=await sealMessage(identity,user.cryptoUserId,conversationId,keys.epoch,messageId,'消息通知查询异常',[],keys.members);
+    let messageStored=false;
+    const failingDb=new Proxy(db,{
+      get(target,property){
+        if(property==='prepare')return (sql:string)=>{
+          if(messageStored&&sql.includes('FROM privacy_settings'))throw new Error('injected webhook privacy lookup failure');
+          return target.prepare(sql);
+        };
+        if(property==='batch')return async (statements:Parameters<D1Database['batch']>[0])=>{
+          const results=await target.batch(statements);
+          messageStored=true;
+          return results;
+        };
+        const value=Reflect.get(target,property,target);
+        return typeof value==='function'?value.bind(target):value;
+      },
+    });
+    const failingClient=new Client({...runtimeEnv,DB:failingDb},executionContext);
+    failingClient.cookie=sender.cookie;
+    identities.set(failingClient,identity);
+    const sent=await failingClient.post(`/api/conversations/${conversationId}/messages`,{messageId,encryptedPayload,attachmentIds:[],replyToMessageId:null});
+    expect(messageStored).toBe(true);
+    expect(sent.status).toBe(201);
+    await Promise.all(pending);
+    const stored=await db.prepare('SELECT id FROM messages WHERE id=?').bind(messageId).first<{id:string}>();
+    expect(stored?.id).toBe(messageId);
+  });
+
   it('creates PBKDF2-backed accounts and sets an HttpOnly, strict session cookie', async () => {
     const client = new Client();
+    const identity=await createIdentity('User_01');
     const response = await client.post('/api/auth/register', {
       username: 'User_01', nickname: 'A', password: 'correct-horse-battery-staple',
+      encryptionPublicKey:identity.encryptionPublicKey,signingPublicKey:identity.signingPublicKey,
     });
     expect(response.status).toBe(201);
     expect(response.headers.get('set-cookie')).toMatch(/HttpOnly/);
@@ -189,13 +311,75 @@ describe('SparkChat on Cloudflare Workers', () => {
     await becomeFriends(alice, bob, bobName);
     const created = await alice.post('/api/conversations/direct', { username: bobName });
     const conversationId = (await created.json() as { conversationId: string }).conversationId;
-    const sent = await alice.post(`/api/conversations/${conversationId}/messages`, { body: '**hello**' });
+    const sent = await sendEncryptedMessage(alice,conversationId,'**hello**');
     expect(sent.status).toBe(201);
+    const plainTextAttempt=await alice.post(`/api/conversations/${conversationId}/messages`,{body:'server must not receive this'});
+    expect(plainTextAttempt.status).toBe(400);
     await bob.patch('/api/me/privacy', { directMessages: 'closed' });
     const denied = await alice.post(`/api/conversations/${conversationId}/messages`, { body: 'not allowed' });
     expect(denied.status, await denied.clone().text()).toBe(403);
     const history = await bob.get(`/api/conversations/${conversationId}/messages`);
-    expect(((await history.json()) as { messages: Array<{ body: string }> }).messages[0].body).toBe('**hello**');
+    const message=((await history.json()) as { messages: Array<{id:string;body:string;senderUserId:string;attachmentIds:string[];encryptedPayload:NonNullable<import('../src/client/types.js').ChatMessage['encryptedPayload']>}> }).messages[0];
+    expect(message.body).toBe('');
+    expect(message.encryptedPayload.version).toBe(1);
+    expect(await decryptTestMessage(bob,conversationId,message)).toBe('**hello**');
+    const stored=await db.prepare('SELECT body,encrypted_payload FROM messages WHERE id=?').bind(message.id).first<{body:string;encrypted_payload:string}>();
+    expect(stored?.body).toBe('');
+    expect(stored?.encrypted_payload).not.toContain('**hello**');
+  });
+
+  it('supports signed replies, ciphertext edits, idempotent reactions and content-clearing deletion', async () => {
+    const aliceName=`interactalice${registrationSequence}`;const bobName=`interactbob${registrationSequence}`;
+    const alice=await register(aliceName);const bob=await register(bobName);await becomeFriends(alice,bob,bobName);
+    const direct=await alice.post('/api/conversations/direct',{username:bobName});const conversationId=(await direct.json() as {conversationId:string}).conversationId;
+    expect((await sendEncryptedMessage(alice,conversationId,'original text')).status).toBe(201);
+    const firstHistory=(await alice.get(`/api/conversations/${conversationId}/messages`).then((response)=>response.json())) as {messages:Array<{id:string;attachmentIds:string[];replyToMessageId:string|null;encryptedPayload:NonNullable<import('../src/client/types.js').ChatMessage['encryptedPayload']>}>};
+    const original=firstHistory.messages[0]!;const originalId=original.id;
+    expect((await alice.post(`/api/conversations/${conversationId}/messages`,{messageId:originalId,attachmentIds:original.attachmentIds,replyToMessageId:original.replyToMessageId,encryptedPayload:original.encryptedPayload})).status).toBe(200);
+    expect((await sendEncryptedMessage(bob,conversationId,'a signed reply',[],originalId)).status).toBe(201);
+    const replyHistory=(await alice.get(`/api/conversations/${conversationId}/messages`).then((response)=>response.json())) as {messages:Array<{id:string;senderUserId:string;attachmentIds:string[];encryptedPayload:NonNullable<import('../src/client/types.js').ChatMessage['encryptedPayload']>;replyToMessageId:string|null}>};
+    const reply=replyHistory.messages.find((message)=>message.replyToMessageId===originalId)!;
+    expect(reply).toBeTruthy();
+    expect(await decryptTestMessage(alice,conversationId,reply)).toBe('a signed reply');
+
+    const bobIdentity=identities.get(bob)!;const bobUser=await account(bob);const keys=(await bob.get(`/api/conversations/${conversationId}/keys`).then((response)=>response.json())) as ConversationKeys;
+    const tamperedId=crypto.randomUUID().replaceAll('-','').toLowerCase();
+    const replyEnvelope=await sealMessage(bobIdentity,bobUser.cryptoUserId,conversationId,keys.epoch,tamperedId,'reply binding',[],keys.members,originalId);
+    const tamperedReply=await bob.post(`/api/conversations/${conversationId}/messages`,{messageId:tamperedId,encryptedPayload:replyEnvelope,attachmentIds:[],replyToMessageId:null});
+    expect(tamperedReply.status).toBe(400);
+
+    const aliceIdentity=identities.get(alice)!;const aliceUser=await account(alice);const aliceKeys=(await alice.get(`/api/conversations/${conversationId}/keys`).then((response)=>response.json())) as ConversationKeys;
+    const editedPayload=await sealMessage(aliceIdentity,aliceUser.cryptoUserId,conversationId,aliceKeys.epoch,originalId,'edited text',[],aliceKeys.members);
+    const edited=await alice.request(`/api/conversations/${conversationId}/messages/${originalId}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({messageId:originalId,encryptedPayload:editedPayload,attachmentIds:[],replyToMessageId:null})});
+    expect(edited.status).toBe(200);
+    const afterEdit=(await bob.get(`/api/conversations/${conversationId}/messages`).then((response)=>response.json())) as {messages:Array<{id:string;editedAt:string|null;senderUserId:string;attachmentIds:string[];encryptedPayload:NonNullable<import('../src/client/types.js').ChatMessage['encryptedPayload']>;replyToMessageId:string|null}>};
+    const editedMessage=afterEdit.messages.find((message)=>message.id===originalId)!;
+    expect(editedMessage.editedAt).toBeTruthy();
+    expect(await decryptTestMessage(bob,conversationId,editedMessage)).toBe('edited text');
+
+    expect((await bob.post(`/api/conversations/${conversationId}/messages/${originalId}/reactions`,{emoji:'👍'})).status).toBe(200);
+    expect((await bob.post(`/api/conversations/${conversationId}/messages/${originalId}/reactions`,{emoji:'👍'})).status).toBe(200);
+    expect((await bob.post(`/api/conversations/${conversationId}/messages/${originalId}/reactions`,{emoji:'🤖'})).status).toBe(400);
+    const reacted=(await bob.get(`/api/conversations/${conversationId}/messages`).then((response)=>response.json())) as {messages:Array<{id:string;reactions:Array<{emoji:string;count:number;reactedByMe:boolean}>}>};
+    expect(reacted.messages.find((message)=>message.id===originalId)?.reactions).toEqual([{emoji:'👍',count:1,reactedByMe:true}]);
+
+    expect((await alice.delete(`/api/conversations/${conversationId}/messages/${originalId}`)).status).toBe(200);
+    const deleted=(await bob.get(`/api/conversations/${conversationId}/messages`).then((response)=>response.json())) as {messages:Array<{id:string;body:string;encryptedPayload:unknown;attachmentIds:string[];deletedAt:string|null;reactions:unknown[]}>};
+    const tombstone=deleted.messages.find((message)=>message.id===originalId)!;
+    expect(tombstone.deletedAt).toBeTruthy();expect(tombstone.body).toBe('');expect(tombstone.encryptedPayload).toBeNull();expect(tombstone.attachmentIds).toEqual([]);expect(tombstone.reactions).toEqual([]);
+    expect((await bob.delete(`/api/conversations/${conversationId}/messages/${originalId}`)).status).toBe(404);
+    expect((await db.prepare('SELECT body,encrypted_payload FROM messages WHERE id=?').bind(originalId).first<{body:string;encrypted_payload:string|null}>())?.encrypted_payload).toBeNull();
+  });
+
+  it('rejects a modified ciphertext when its sender signature no longer matches', async () => {
+    const aliceName=`sigalice${registrationSequence}`;const bobName=`sigbob${registrationSequence}`;
+    const alice=await register(aliceName);const bob=await register(bobName);await becomeFriends(alice,bob,bobName);
+    const direct=await alice.post('/api/conversations/direct',{username:bobName});const conversationId=(await direct.json() as {conversationId:string}).conversationId;
+    const identity=identities.get(alice)!;const user=await account(alice);const keys=(await alice.get(`/api/conversations/${conversationId}/keys`).then((response)=>response.json())) as ConversationKeys;
+    const messageId=crypto.randomUUID().replaceAll('-','').toLowerCase();const valid=await sealMessage(identity,user.cryptoUserId,conversationId,keys.epoch,messageId,'signed plaintext',[],keys.members);
+    const final=valid.ciphertext.at(-1)==='A'?'B':'A';const tampered={...valid,ciphertext:`${valid.ciphertext.slice(0,-1)}${final}`};
+    const rejected=await alice.post(`/api/conversations/${conversationId}/messages`,{messageId,encryptedPayload:tampered,attachmentIds:[]});
+    expect(rejected.status).toBe(400);expect((await bob.get(`/api/conversations/${conversationId}/messages`).then((response)=>response.json()) as {messages:unknown[]}).messages).toHaveLength(0);
   });
 
   it('does not add a group invitee until they explicitly accept', async () => {
@@ -218,6 +402,33 @@ describe('SparkChat on Cloudflare Workers', () => {
     const accepted = await guest.post(`/api/group-invites/${invite.id}/accept`);
     expect(accepted.status).toBe(200);
     expect((await guest.get('/api/conversations').then((r) => r.json()) as { conversations: unknown[] }).conversations).toHaveLength(1);
+  });
+
+  it('limits each group message key to members active in its signed epoch', async () => {
+    const ownerName=`epochowner${registrationSequence}`;const guestName=`epochguest${registrationSequence}`;
+    const owner=await register(ownerName);const guest=await register(guestName);await becomeFriends(owner,guest,guestName);
+    const created=await owner.post('/api/groups',{title:'Epoch confidentiality'});const conversationId=(await created.json() as {conversationId:string}).conversationId;
+    const before=((await owner.get(`/api/conversations/${conversationId}/keys`).then((response)=>response.json())) as ConversationKeys).epoch;
+    expect((await sendEncryptedMessage(owner,conversationId,'before invitation')).status).toBe(201);
+    await owner.post(`/api/groups/${conversationId}/invites`,{usernames:[guestName]});
+    const invite=((await guest.get('/api/group-invites').then((response)=>response.json())) as {invites:Array<{id:string}>}).invites[0];
+    await guest.post(`/api/group-invites/${invite.id}/accept`);
+    const after=((await guest.get(`/api/conversations/${conversationId}/keys`).then((response)=>response.json())) as ConversationKeys).epoch;
+    expect(after).toBe(before+1);
+    const guestId=(await account(guest)).cryptoUserId;
+    const history=((await guest.get(`/api/conversations/${conversationId}/messages`).then((response)=>response.json())) as {messages:Array<{id:string;body:string;senderUserId:string;attachmentIds:string[];encryptedPayload:NonNullable<import('../src/client/types.js').ChatMessage['encryptedPayload']>}>}).messages;
+    const old=history[0];
+    expect(old.encryptedPayload.recipients.some((recipient)=>recipient.userId===guestId)).toBe(false);
+    await expect(decryptTestMessage(guest,conversationId,old)).rejects.toThrow();
+    const newMessage=await sendEncryptedMessage(owner,conversationId,'after invitation');
+    expect(newMessage.status).toBe(201);
+    const current=((await guest.get(`/api/conversations/${conversationId}/messages`).then((response)=>response.json())) as {messages:Array<{id:string;body:string;senderUserId:string;attachmentIds:string[];encryptedPayload:NonNullable<import('../src/client/types.js').ChatMessage['encryptedPayload']>}>}).messages;
+    expect(await decryptTestMessage(guest,conversationId,current.at(-1)!)).toBe('after invitation');
+    expect((await owner.delete(`/api/groups/${conversationId}/members/${guestName}`)).status).toBe(200);
+    const removedSend=await sendEncryptedMessage(owner,conversationId,'after removal');expect(removedSend.status).toBe(201);const removedMessageId=(await removedSend.json() as {messageId:string}).messageId;
+    const stored=await db.prepare('SELECT encrypted_payload FROM messages WHERE id=?').bind(removedMessageId).first<{encrypted_payload:string}>();
+    expect((JSON.parse(stored!.encrypted_payload) as EncryptedMessage).recipients.map((recipient)=>recipient.userId)).not.toContain(guestId);
+    expect((await guest.get(`/api/conversations/${conversationId}/messages`)).status).toBe(404);
   });
 
   it('releases a group capacity slot when an invite is declined and permits a fresh invite', async () => {
@@ -275,15 +486,15 @@ describe('SparkChat on Cloudflare Workers', () => {
     const olderId = (await olderGroup.json() as { conversationId: string }).conversationId;
     const newerGroup = await owner.post('/api/groups', { title: 'Newer group' });
     const newerId = (await newerGroup.json() as { conversationId: string }).conversationId;
-    expect((await owner.post(`/api/conversations/${newerId}/messages`, { body: 'Newer visible message' })).status).toBe(201);
+    expect((await sendEncryptedMessage(owner,newerId,'Newer visible message')).status).toBe(201);
     await owner.post(`/api/groups/${olderId}/invites`, { usernames: [guestName] });
     const invite = ((await guest.get('/api/group-invites').then((r) => r.json())) as { invites: Array<{ id: string }> }).invites[0];
     await guest.post(`/api/group-invites/${invite.id}/accept`);
-    expect((await owner.post(`/api/conversations/${olderId}/messages`, { body: 'Latest visible message' })).status).toBe(201);
-    expect((await guest.post(`/api/conversations/${olderId}/messages`, { body: 'Secret blocked preview' })).status).toBe(201);
+    expect((await sendEncryptedMessage(owner,olderId,'Latest visible message')).status).toBe(201);
+    expect((await sendEncryptedMessage(guest,olderId,'Secret blocked preview')).status).toBe(201);
     expect((await owner.post('/api/blocks', { username: guestName })).status).toBe(201);
-    const conversations = ((await owner.get('/api/conversations').then((r) => r.json())) as { conversations: Array<{ title: string; lastMessage: string }> }).conversations;
-    expect(conversations[0]).toMatchObject({ title: 'Older group', lastMessage: 'Latest visible message' });
+    const conversations = ((await owner.get('/api/conversations').then((r) => r.json())) as { conversations: Array<{ title: string; lastMessage: string;lastMessageEncrypted:boolean }> }).conversations;
+    expect(conversations[0]).toMatchObject({ title: 'Older group', lastMessage: '',lastMessageEncrypted:true });
     expect(JSON.stringify(conversations)).not.toContain('Secret blocked preview');
   });
 
@@ -335,21 +546,33 @@ describe('SparkChat on Cloudflare Workers', () => {
     await becomeFriends(sender, recipient, recipientName);
     const direct = await sender.post('/api/conversations/direct', { username: recipientName });
     const conversationId = (await direct.json() as { conversationId: string }).conversationId;
+    const mediaId=crypto.randomUUID().replaceAll('-','').toLowerCase();
+    const encrypted=await encryptAttachment(await new Blob(['private notes']).arrayBuffer(),mediaId);
+    const encryptedBytes=new Uint8Array(new ArrayBuffer(encrypted.ciphertext.byteLength));encryptedBytes.set(encrypted.ciphertext);
     const form = new FormData();
     form.set('purpose', 'attachment');
-    form.set('file', new File(['private notes'], 'notes.txt', { type: 'text/plain' }));
+    form.set('file', new File([encryptedBytes.buffer], 'encrypted.bin', { type: 'application/octet-stream' }));
+    form.set('mediaId',mediaId);
     const upload = await sender.post('/api/media', form);
     expect(upload.status, await upload.clone().text()).toBe(201);
     const media = await upload.json() as { url: string; mediaId: string };
-    expect(media.url).toContain('?name=notes.txt');
+    expect(media.url).toContain('?name=encrypted.bin');
     expect((await recipient.get(media.url)).status).toBe(404);
-    const sent = await sender.post(`/api/conversations/${conversationId}/messages`, { body: `See file<${media.url}>` });
+    const encryptedReference=`/api/media/${mediaId}?name=notes.txt#sc-e2ee=v1.${encrypted.key}.${encrypted.iv}`;
+    const sent = await sendEncryptedMessage(sender,conversationId,`See file<${encryptedReference}>`,[mediaId]);
     expect(sent.status).toBe(201);
     const download = await recipient.get(media.url);
     expect(download.status).toBe(200);
     expect(download.headers.get('content-type')).toContain('application/octet-stream');
     expect(download.headers.get('content-disposition')).toContain('attachment');
-    expect(new TextDecoder().decode(await download.arrayBuffer())).toBe('private notes');
+    const storedCiphertext=await download.arrayBuffer();
+    expect(new TextDecoder().decode(storedCiphertext)).not.toContain('private notes');
+    expect(new TextDecoder().decode(await decryptAttachment(storedCiphertext,mediaId,encrypted.key,encrypted.iv))).toBe('private notes');
+    const history=((await recipient.get(`/api/conversations/${conversationId}/messages`).then((response)=>response.json())) as {messages:Array<{id:string;body:string;senderUserId:string;attachmentIds:string[];encryptedPayload:NonNullable<import('../src/client/types.js').ChatMessage['encryptedPayload']>}>}).messages[0];
+    expect(await decryptTestMessage(recipient,conversationId,history)).toContain(encryptedReference);
+    const metadata=await db.prepare('SELECT original_name,mime_type FROM media WHERE id=?').bind(mediaId).first<{original_name:string;mime_type:string}>();
+    expect(metadata).toMatchObject({original_name:'encrypted.bin',mime_type:'application/octet-stream'});
+    expect(JSON.stringify(metadata)).not.toContain('notes.txt');
     expect((await sender.delete(`/api/media/${media.mediaId}`)).status).toBe(409);
     const owner = await db.prepare('SELECT object_key FROM media WHERE id=?').bind(media.mediaId).first<{ object_key: string }>();
     expect(owner?.object_key).toMatch(/^media\/[a-f0-9]{32}$/);
@@ -357,7 +580,7 @@ describe('SparkChat on Cloudflare Workers', () => {
 
   it('caps streamed multipart bodies even when Content-Length is missing', async () => {
     const owner = await register(`stream${registrationSequence}`);
-    const maxBodyBytes = 20 * 1024 * 1024 + 64 * 1024;
+    const maxBodyBytes = 20 * 1024 * 1024 + 16 + 64 * 1024;
     let sent = 0;
     const body = new ReadableStream<Uint8Array>({
       pull(controller) {
