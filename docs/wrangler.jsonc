@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "sparkchat-docs",
+  "compatibility_date": "2026-11-06",
+  "workers_dev": false,
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "404-page"
+  },
+  "routes": [
+    {
+      "pattern": "docs.sparkchat.boomdee.dpdns.org",
+      "custom_domain": true
+    }
+  ]
+}
