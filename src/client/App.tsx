@@ -286,6 +286,12 @@ export function App() {
   }, [user?.username, locale]);
 
   useEffect(() => {
+    const authError = new URLSearchParams(window.location.search).get('auth_error');
+    if (authError) {
+      const key: Record<string, TranslationKey> = { oidc_unavailable:'oidcUnavailable', oidc_invalid_state:'oidcInvalidState', oidc_cancelled:'oidcInvalidState', oidc_denied:'oidcDenied', oidc_account_not_linked:'oidcAccountNotLinked', oidc_invalid_token:'oidcInvalidToken' };
+      setError(t(key[authError] || 'oidcUnavailable', locale));
+      const clean = new URL(window.location.href); clean.searchParams.delete('auth_error'); window.history.replaceState({}, '', clean);
+    }
     document.documentElement.lang = locale;
     if (!user) {
       api<{user: SelfUser | null}>('/api/auth/me').then((result) => {

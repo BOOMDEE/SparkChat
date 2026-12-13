@@ -1,0 +1,50 @@
+export const VOIDID_ISSUER = 'https://account.boomdee.dpdns.org/api/auth';
+export const OIDC_STATE_COOKIE = 'sparkchat_oidc_state';
+export const OIDC_NONCE_COOKIE = 'sparkchat_oidc_nonce';
+export const OIDC_VERIFIER_COOKIE = 'sparkchat_oidc_verifier';
+export const OIDC_MAX_AGE_SECONDS = 600;
+
+type Discovery = { issuer: string; authorization_endpoint: string; token_endpoint: string; userinfo_endpoint?: string; jwks_uri: string };
+type JwtHeader = { alg?: string; kid?: string; typ?: string };
+export type OidcClaims = { iss?: string; sub?: string; aud?: string | string[]; exp?: number; iat?: number; nonce?: string; name?: string; preferred_username?: string; email?: string };
+
+function b64urlBytes(value: string): Uint8Array {
+  const padded = value.replaceAll('-', '+').replaceAll('_', '/') + '='.repeat((4 - value.length % 4) % 4);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+function b64urlJson<T>(value: string): T { return JSON.parse(new TextDecoder().decode(b64urlBytes(value))) as T; }
+function b64url(value: Uint8Array): string { let binary = ''; for (const byte of value) binary += String.fromCharCode(byte); return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, ''); }
+export function randomUrlSafe(bytes = 32): string { return b64url(crypto.getRandomValues(new Uint8Array(bytes))); }
+export async function pkceChallenge(verifier: string): Promise<string> { return b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)))); }
+
+export async function fetchDiscovery(issuer = VOIDID_ISSUER, fetcher: typeof fetch = fetch): Promise<Discovery> {
+  const response = await fetcher(`${issuer}/.well-known/openid-configuration`, { headers: { accept: 'application/json' } });
+  if (!response.ok) throw new Error('OIDC_DISCOVERY_FAILED');
+  const discovery = await response.json() as Partial<Discovery>;
+  if (discovery.issuer !== issuer || !discovery.authorization_endpoint || !discovery.token_endpoint || !discovery.jwks_uri) throw new Error('OIDC_DISCOVERY_INVALID');
+  return discovery as Discovery;
+}
+
+function audienceMatches(aud: string | string[] | undefined, clientId: string): boolean { return Array.isArray(aud) ? aud.includes(clientId) : aud === clientId; }
+export async function verifyIdToken(token: string, expected: { issuer: string; clientId: string; nonce: string; jwks: Record<string, JsonWebKey>; now?: number }): Promise<OidcClaims> {
+  const parts = token.split('.'); if (parts.length !== 3) throw new Error('OIDC_ID_TOKEN_INVALID');
+  const header = b64urlJson<JwtHeader>(parts[0]); const claims = b64urlJson<OidcClaims>(parts[1]);
+  if (!header.kid || !['RS256', 'ES256'].includes(header.alg || '')) throw new Error('OIDC_ID_TOKEN_ALG');
+  if (claims.iss !== expected.issuer || !claims.sub || !audienceMatches(claims.aud, expected.clientId) || claims.nonce !== expected.nonce) throw new Error('OIDC_ID_TOKEN_CLAIMS');
+  const now = expected.now ?? Math.floor(Date.now() / 1000);
+  if (!claims.exp || claims.exp <= now || (claims.iat && claims.iat > now + 60)) throw new Error('OIDC_ID_TOKEN_EXPIRED');
+  const jwk = expected.jwks[header.kid]; if (!jwk) throw new Error('OIDC_JWK_NOT_FOUND');
+  const algorithm = header.alg === 'RS256' ? { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' } : { name: 'ECDSA', namedCurve: 'P-256' };
+  const key = await crypto.subtle.importKey('jwk', jwk, algorithm, false, ['verify']);
+  const signature = b64urlBytes(parts[2]) as Uint8Array<ArrayBuffer>;
+  const valid = await crypto.subtle.verify(header.alg === 'RS256' ? algorithm : { name: 'ECDSA', hash: 'SHA-256' }, key, signature, new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
+  if (!valid) throw new Error('OIDC_ID_TOKEN_SIGNATURE');
+  return claims;
+}
+export function oidcCookie(name: string, value: string, url: URL): string { const secure = url.protocol === 'https:' ? '; Secure' : ''; return `${name}=${value}; Path=/api/auth/voidid; Max-Age=${OIDC_MAX_AGE_SECONDS}; HttpOnly; SameSite=Lax${secure}`; }
+export function clearOidcCookie(name: string, url: URL): string { return oidcCookie(name, '', url) + '; Max-Age=0'; }
+export function readCookie(request: Request, name: string): string | null { const raw = request.headers.get('cookie') || ''; for (const part of raw.split(';')) { const i = part.indexOf('='); if (i >= 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim() || null; } return null; }
+export { b64urlJson };
