@@ -8,6 +8,7 @@ import { blockOutbox, createIdentity, decryptAttachment, deleteIdentity, encrypt
 import type { LocalIdentity, QueuedMessage } from './e2ee.js';
 import { formatDate, getLocale, setLocale, t, type Locale, type TranslationKey } from './i18n.js';
 import { AuthScreen } from './components/AuthScreen.js';
+import { VoidIdBinding } from './components/VoidIdBinding.js';
 import { isVoidIdConfigured, startVoidIdLogin } from './voidid.js';
 import { PersonRow, SelectRow } from './components/People.js';
 import { Avatar, Button, EmptyBlock, EmptyInline, NavButton, PageHeader } from './components/ui.js';
@@ -100,6 +101,7 @@ export function App() {
   const [user, setUser] = useState<SelfUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [voidIdBusy, setVoidIdBusy] = useState(false);
+  const [voidIdBinding, setVoidIdBinding] = useState(() => new URLSearchParams(window.location.search).get('auth_bind') === '1');
   const [cryptoIdentity,setCryptoIdentity]=useState<LocalIdentity|null>(null);
   const [cryptoReady,setCryptoReady]=useState(false);
   const [cryptoProblem,setCryptoProblem]=useState('');
@@ -810,6 +812,7 @@ export function App() {
   }
 
   if (authLoading) return <div className="loading-screen">{t('loading',locale)}</div>;
+  if (voidIdBinding) return <VoidIdBinding locale={locale} onComplete={(nextUser)=>{ setVoidIdBinding(false); const clean=new URL(window.location.href); clean.searchParams.delete('auth_bind'); window.history.replaceState({},'',clean); setUser(nextUser); setProfileForm({nickname:nextUser.nickname,sparkCallUsername:nextUser.sparkCallUsername||''}); setPrivacy(nextUser.privacy); void configureCrypto(nextUser); }} onCancel={()=>{ setVoidIdBinding(false); const clean=new URL(window.location.href); clean.searchParams.delete('auth_bind'); window.history.replaceState({},'',clean); setError(t('oidcBindingCancelled',locale)); }} />;
   if (!user) return <AuthScreen locale={locale} onLocale={changeLocale} onSubmit={login} busy={busy} error={error} voidIdAvailable={isVoidIdConfigured()} voidIdBusy={voidIdBusy} onVoidId={startVoidId} />;
 
   return <div className="app-frame">

@@ -5,12 +5,15 @@ import uploadStateMigration from '../migrations/0002_media_upload_state.sql?raw'
 import e2eeMigration from '../migrations/0003_end_to_end_encryption.sql?raw';
 import webhookMigration from '../migrations/0004_webhooks.sql?raw';
 import messageInteractionsMigration from '../migrations/0005_message_interactions.sql?raw';
+import oidcIdentityMigration from '../migrations/0006_oidc_identity.sql?raw';
+import oidcBindingMigration from '../migrations/0007_oidc_binding.sql?raw';
 import workerEntry from '../src/worker.js';
 import type { D1Database, Env, R2Bucket } from '../src/worker/platform.js';
 import { t } from '../src/client/i18n.js';
 import { createIdentity, decryptAttachment, encryptAttachment, openMessageForUser, sealMessage, type LocalIdentity } from '../src/client/e2ee.js';
 import type { ConversationKeys, SelfUser } from '../src/client/types.js';
 import type { EncryptedMessage } from '../src/shared/e2ee.js';
+import { hashToken } from '../src/worker/domain.js';
 
 const origin = 'https://sparkchat.test';
 const runtimeEnv = env as unknown as Env;
@@ -118,6 +121,8 @@ beforeAll(async () => {
   await db.batch(e2eeMigration.split(';').map((sql)=>sql.trim()).filter(Boolean).map((sql)=>db.prepare(sql)));
   await db.batch(webhookMigration.split(';').map((sql)=>sql.trim()).filter(Boolean).map((sql)=>db.prepare(sql)));
   await db.batch(messageInteractionsMigration.split(';').map((sql)=>sql.trim()).filter(Boolean).map((sql)=>db.prepare(sql)));
+  await db.batch(oidcIdentityMigration.split(';').map((sql)=>sql.trim()).filter(Boolean).map((sql)=>db.prepare(sql)));
+  await db.batch(oidcBindingMigration.split(';').map((sql)=>sql.trim()).filter(Boolean).map((sql)=>db.prepare(sql)));
   const migrated = await db.prepare('SELECT upload_state FROM media WHERE id=?').bind(legacyMediaId).first<{ upload_state: string }>();
   legacyMediaMigrationPreserved = migrated?.upload_state === 'ready';
   await db.prepare('DELETE FROM media WHERE id=?').bind(legacyMediaId).run();
@@ -131,6 +136,8 @@ it('applies forward media and E2EE migrations without losing existing D1 rows', 
 beforeEach(async () => {
   const cleanup = [
     'DELETE FROM rate_limits',
+    'DELETE FROM oidc_binding_transactions',
+    'DELETE FROM oidc_identities',
     'DELETE FROM message_media',
     'DELETE FROM messages',
     'DELETE FROM group_invites',
@@ -690,5 +697,56 @@ describe('SparkChat on Cloudflare Workers', () => {
     expect(t('brand', 'zh-CN')).toBe('SparkChat');
     expect(t('directInfo', 'en-US')).toContain('Friendships apply only on this server');
     expect(t('directInfo', 'zh-CN')).toContain('仅属于当前服务器');
+  });
+});
+
+
+describe('explicit VoidID binding', () => {
+  async function pending(client: Client, subject: string, status = 'pending', expires = new Date(Date.now() + 600000).toISOString()) {
+    const token = `binding-token-${crypto.randomUUID()}`;
+    await db.prepare('INSERT INTO oidc_binding_transactions(id,browser_hash,issuer,subject,status,expires_at) VALUES(?,?,?,?,?,?)')
+      .bind(crypto.randomUUID().replaceAll('-', ''), await hashToken(token), 'https://account.boomdee.dpdns.org/api/auth', subject, status, expires).run();
+    client.cookie = `sparkchat_oidc_binding=${token}`;
+    return token;
+  }
+  it('requires password re-authentication and explicit confirmation, then preserves the existing account data', async () => {
+    const old = await register(`bindold${registrationSequence}`);
+    const oldAccount = await account(old);
+    const transaction = await pending(new Client(), `subject-${registrationSequence}`);
+    const browser = new Client(); browser.cookie = `sparkchat_oidc_binding=${transaction}`;
+    expect((await browser.post('/api/auth/voidid/bind/reauth', { username: oldAccount.username, password: 'wrong-password' })).status).toBe(401);
+    expect((await browser.post('/api/auth/voidid/bind/confirm', {})).status).toBe(409);
+    expect((await browser.post('/api/auth/voidid/bind/reauth', { username: oldAccount.username, password: 'correct-horse-battery-staple' })).status).toBe(200);
+    expect((await browser.post('/api/auth/voidid/bind/confirm', {})).status).toBe(200);
+    const mapped = await db.prepare('SELECT user_id FROM oidc_identities WHERE subject=?').bind(`subject-${registrationSequence}`).first<{user_id:string}>();
+    expect(mapped?.user_id).toBe(oldAccount.cryptoUserId);
+    expect((await browser.get('/api/me')).status).toBe(200);
+    expect((await browser.get('/api/me').then((r)=>r.json()) as {user:{username:string}}).user.username).toBe(oldAccount.username);
+  });
+  it('does not write on cancellation or unconfirmed re-authentication', async () => {
+    const client = new Client(); const token = await pending(client, `cancel-${registrationSequence}`);
+    expect((await client.post('/api/auth/voidid/bind/cancel', {})).status).toBe(204);
+    expect(await db.prepare('SELECT COUNT(*) AS count FROM oidc_identities WHERE subject=?').bind(`cancel-${registrationSequence}`).first<{count:number}>()).toMatchObject({count:0});
+    expect((await client.post('/api/auth/voidid/bind/confirm', {})).status).toBe(401);
+    expect(token).toBeTruthy();
+  });
+  it('rejects an already-bound subject and a second binding for the same user without overwriting either mapping', async () => {
+    const firstClient = await register(`bindfirst${registrationSequence}`); const secondClient = await register(`bindsecond${registrationSequence}`);
+    const firstUser = await account(firstClient); const secondUser = await account(secondClient);
+    await db.prepare('INSERT INTO oidc_identities(issuer,subject,user_id) VALUES(?,?,?)').bind('https://account.boomdee.dpdns.org/api/auth', `occupied-${registrationSequence}`, firstUser.cryptoUserId).run();
+    const browser = new Client(); const token = await pending(browser, `occupied-${registrationSequence}`, 'reauthenticated');
+    await db.prepare('UPDATE oidc_binding_transactions SET user_id=? WHERE browser_hash=?').bind(secondUser.cryptoUserId, await hashToken(token)).run();
+    expect((await browser.post('/api/auth/voidid/bind/confirm', {})).status).toBe(409);
+    const count = await db.prepare('SELECT COUNT(*) AS count FROM oidc_identities WHERE subject=?').bind(`occupied-${registrationSequence}`).first<{count:number}>();
+    expect(count?.count).toBe(1);
+  });
+  it('rejects expired and replayed pending transactions', async () => {
+    const expired = new Client(); await pending(expired, `expired-${registrationSequence}`, 'pending', new Date(Date.now() - 1000).toISOString());
+    expect((await expired.post('/api/auth/voidid/bind/reauth', { username: 'nobody', password: 'wrong' })).status).toBe(410);
+    const replayUser = await register(`replayuser${registrationSequence}`); const replayAccount = await account(replayUser);
+    const live = new Client(); await pending(live, `replay-${registrationSequence}`, 'reauthenticated');
+    await db.prepare('UPDATE oidc_binding_transactions SET user_id=? WHERE subject=?').bind(replayAccount.cryptoUserId, `replay-${registrationSequence}`).run();
+    expect((await live.post('/api/auth/voidid/bind/confirm', {})).status).toBe(200);
+    expect((await live.post('/api/auth/voidid/bind/confirm', {})).status).toBe(401);
   });
 });

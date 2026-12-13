@@ -2,6 +2,7 @@ export const VOIDID_ISSUER = 'https://account.boomdee.dpdns.org/api/auth';
 export const OIDC_STATE_COOKIE = 'sparkchat_oidc_state';
 export const OIDC_NONCE_COOKIE = 'sparkchat_oidc_nonce';
 export const OIDC_VERIFIER_COOKIE = 'sparkchat_oidc_verifier';
+export const OIDC_BINDING_COOKIE = 'sparkchat_oidc_binding';
 export const OIDC_MAX_AGE_SECONDS = 600;
 
 type Discovery = { issuer: string; authorization_endpoint: string; token_endpoint: string; userinfo_endpoint?: string; jwks_uri: string };
@@ -46,5 +47,7 @@ export async function verifyIdToken(token: string, expected: { issuer: string; c
 }
 export function oidcCookie(name: string, value: string, url: URL): string { const secure = url.protocol === 'https:' ? '; Secure' : ''; return `${name}=${value}; Path=/api/auth/voidid; Max-Age=${OIDC_MAX_AGE_SECONDS}; HttpOnly; SameSite=Lax${secure}`; }
 export function clearOidcCookie(name: string, url: URL): string { return oidcCookie(name, '', url) + '; Max-Age=0'; }
+export function bindingCookie(value: string, url: URL): string { const secure = url.protocol === 'https:' ? '; Secure' : ''; return `${OIDC_BINDING_COOKIE}=${value}; Path=/api/auth/voidid/bind; Max-Age=${OIDC_MAX_AGE_SECONDS}; HttpOnly; SameSite=Strict${secure}`; }
+export function clearBindingCookie(url: URL): string { return bindingCookie('', url) + '; Max-Age=0'; }
 export function readCookie(request: Request, name: string): string | null { const raw = request.headers.get('cookie') || ''; for (const part of raw.split(';')) { const i = part.indexOf('='); if (i >= 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim() || null; } return null; }
 export { b64urlJson };
