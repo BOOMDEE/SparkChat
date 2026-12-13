@@ -1,15 +1,18 @@
 import { useState, type FormEvent } from 'react';
-import { Globe2, MessageSquare, Shield } from 'lucide-react';
+import { Globe2, KeyRound, MessageSquare, Shield } from 'lucide-react';
 import { t, type Locale } from '../i18n.js';
 import type { AuthForm } from '../types.js';
 import { Button, Field, Notice } from './ui.js';
 
-export function AuthScreen({ locale, onLocale, onSubmit, busy, error }: {
+export function AuthScreen({ locale, onLocale, onSubmit, busy, error, voidIdAvailable, voidIdBusy, onVoidId }: {
   locale: Locale;
   onLocale: () => void;
   onSubmit: (form: AuthForm, signup: boolean) => Promise<void>;
   busy: boolean;
   error: string;
+  voidIdAvailable: boolean;
+  voidIdBusy: boolean;
+  onVoidId: () => Promise<void>;
 }) {
   const [signup, setSignup] = useState(false);
   const [username, setUsername] = useState('');
@@ -46,6 +49,13 @@ export function AuthScreen({ locale, onLocale, onSubmit, busy, error }: {
           <h2 id="auth-form-title" className="visually-hidden">{t(signup ? 'signUp' : 'signIn', locale)}</h2>
           <form onSubmit={submit} className="auth-form">
             {error && <Notice>{error}</Notice>}
+            {!signup && voidIdAvailable && <>
+              <button className="voidid-button focus-ring" type="button" onClick={() => void onVoidId()} disabled={busy || voidIdBusy}>
+                <KeyRound size={16} aria-hidden="true" />
+                {voidIdBusy ? t('voidIdConnecting', locale) : t('continueWithVoidId', locale)}
+              </button>
+              <div className="auth-divider" aria-hidden="true"><span>{t('orContinueWith', locale)}</span></div>
+            </>}
             <Field
               label={t('id', locale)}
               value={username}

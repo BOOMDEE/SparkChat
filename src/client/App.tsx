@@ -8,6 +8,7 @@ import { blockOutbox, createIdentity, decryptAttachment, deleteIdentity, encrypt
 import type { LocalIdentity, QueuedMessage } from './e2ee.js';
 import { formatDate, getLocale, setLocale, t, type Locale, type TranslationKey } from './i18n.js';
 import { AuthScreen } from './components/AuthScreen.js';
+import { isVoidIdConfigured, startVoidIdLogin } from './voidid.js';
 import { PersonRow, SelectRow } from './components/People.js';
 import { Avatar, Button, EmptyBlock, EmptyInline, NavButton, PageHeader } from './components/ui.js';
 import type { AuthForm, BlockedUser, ChatMessage, Conversation, ConversationKeys, FriendRequest, GroupInvite, GroupMember, Privacy, Profile, Scope, SelfUser, Tab, UserSummary, Visibility } from './types.js';
@@ -98,6 +99,7 @@ export function App() {
   const [mobileNavigation, setMobileNavigation] = useState(false);
   const [user, setUser] = useState<SelfUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
+  const [voidIdBusy, setVoidIdBusy] = useState(false);
   const [cryptoIdentity,setCryptoIdentity]=useState<LocalIdentity|null>(null);
   const [cryptoReady,setCryptoReady]=useState(false);
   const [cryptoProblem,setCryptoProblem]=useState('');
@@ -480,6 +482,16 @@ export function App() {
     });
   }
 
+  async function startVoidId() {
+    setVoidIdBusy(true);
+    setError('');
+    try {
+      await startVoidIdLogin();
+    } catch {
+      setError(t('voidIdUnavailable', locale));
+      setVoidIdBusy(false);
+    }
+  }
   async function login(form: AuthForm, signup: boolean) {
     setBusy(true); setError('');
     let createdIdentity=false;
@@ -792,7 +804,7 @@ export function App() {
   }
 
   if (authLoading) return <div className="loading-screen">{t('loading',locale)}</div>;
-  if (!user) return <AuthScreen locale={locale} onLocale={changeLocale} onSubmit={login} busy={busy} error={error} />;
+  if (!user) return <AuthScreen locale={locale} onLocale={changeLocale} onSubmit={login} busy={busy} error={error} voidIdAvailable={isVoidIdConfigured()} voidIdBusy={voidIdBusy} onVoidId={startVoidId} />;
 
   return <div className="app-frame">
     <header className="app-topbar">

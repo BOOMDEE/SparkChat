@@ -1982,6 +1982,36 @@ a {
   height:40px;
   font-size:var(--font-ui);
 }
+.voidid-button {
+  min-height:40px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  gap:8px;
+  border:1px solid var(--strong);
+  border-radius:6px;
+  background:var(--strong);
+  color:var(--on-strong);
+  font-size:var(--font-ui);
+  font-weight:550;
+}
+.voidid-button:hover:not(:disabled) {
+  opacity:.88;
+}
+.auth-divider {
+  display:flex;
+  align-items:center;
+  gap:10px;
+  margin:2px 0 4px;
+  color:var(--muted);
+  font-size:var(--font-dense);
+}
+.auth-divider::before,.auth-divider::after {
+  content:'';
+  height:1px;
+  flex:1;
+  background:var(--line);
+}
 .auth-switch-line {
   display:flex;
   flex-wrap:wrap;
