@@ -142,6 +142,8 @@ Workers runtime 测试覆盖注册/密钥身份、私聊密文与签名篡改拒
 
 Apache License 2.0，版权署名 **尹嘉骐**。完整文本见 [`LICENSE`](LICENSE)。
 
+认证页复用了公开 ThreeUI Community 的 Dot Border Button DOM/CSS 源码（MIT，Copyright (c) 2026 Meng To），并保留原生 React `<button>` 的表单、键盘、焦点、禁用和辅助技术语义。来源与完整 MIT 署名见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)；未使用 Pro/Beta 源码。
+
 ---
 
 # SparkChat (English)
@@ -288,3 +290,5 @@ See [`AGENTS.md`](AGENTS.md) for product boundaries and coding-agent guidance, [
 ## License
 
 Apache License 2.0, copyright **尹嘉骐**. See [`LICENSE`](LICENSE) for the complete text.
+
+The auth screen adapts the public ThreeUI Community Dot Border Button DOM/CSS source (MIT, Copyright (c) 2026 Meng To) while retaining native React `<button>` form, keyboard, focus, disabled, and assistive-technology semantics. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for source and the complete MIT attribution; no Pro/Beta source is used.
