@@ -723,6 +723,22 @@ describe('explicit VoidID binding', () => {
     expect((await browser.get('/api/me')).status).toBe(200);
     expect((await browser.get('/api/me').then((r)=>r.json()) as {user:{username:string}}).user.username).toBe(oldAccount.username);
   });
+  it('preserves the active session and cookie when a logged-in user confirms binding', async () => {
+    const current = await register(`bindsession${registrationSequence}`);
+    const currentAccount = await account(current);
+    const before = await db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE user_id=?').bind(currentAccount.cryptoUserId).first<{count:number}>();
+    const browser = new Client();
+    const token = await pending(browser, `session-${registrationSequence}`);
+    browser.cookie = `${current.cookie}; sparkchat_oidc_binding=${token}`;
+    expect((await browser.post('/api/auth/voidid/bind/reauth', { username: currentAccount.username, password: 'correct-horse-battery-staple' })).status).toBe(200);
+    const confirmed = await browser.post('/api/auth/voidid/bind/confirm', {});
+    expect(confirmed.status).toBe(200);
+    expect(confirmed.headers.get('set-cookie')).not.toMatch(/sparkchat_session=/);
+    expect((await current.get('/api/me')).status).toBe(200);
+    expect((await current.get('/api/me').then((r)=>r.json()) as {user:{username:string}}).user.username).toBe(currentAccount.username);
+    const after = await db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE user_id=?').bind(currentAccount.cryptoUserId).first<{count:number}>();
+    expect(after?.count).toBe(before?.count);
+  });
   it('does not write on cancellation or unconfirmed re-authentication', async () => {
     const client = new Client(); const token = await pending(client, `cancel-${registrationSequence}`);
     expect((await client.post('/api/auth/voidid/bind/cancel', {})).status).toBe(204);
