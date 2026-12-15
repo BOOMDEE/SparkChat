@@ -12,6 +12,14 @@ describe('OIDC helpers', () => {
     }), { status: 200 }));
     expect(response.authorization_endpoint).toContain('/authorize');
   });
+  it('rejects discovery endpoints that are not HTTPS or contain URL credentials', async () => {
+    await expect(fetchDiscovery('https://issuer.example.test', async () => new Response(JSON.stringify({
+      issuer: 'https://issuer.example.test', authorization_endpoint: 'http://issuer.example.test/authorize', token_endpoint: 'https://issuer.example.test/token', jwks_uri: 'https://issuer.example.test/jwks',
+    }), { status: 200 }))).rejects.toThrow('OIDC_DISCOVERY_INVALID');
+    await expect(fetchDiscovery('https://issuer.example.test', async () => new Response(JSON.stringify({
+      issuer: 'https://issuer.example.test', authorization_endpoint: 'https://issuer.example.test/authorize', token_endpoint: 'https://client:secret@issuer.example.test/token', jwks_uri: 'https://issuer.example.test/jwks',
+    }), { status: 200 }))).rejects.toThrow('OIDC_DISCOVERY_INVALID');
+  });
 
   it('generates the RFC 7636 S256 challenge', async () => {
     expect(await pkceChallenge('dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk')).toBe('E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM');

@@ -10,6 +10,15 @@ type Discovery = { issuer: string; authorization_endpoint: string; token_endpoin
 type JwtHeader = { alg?: string; kid?: string; typ?: string };
 export type OidcClaims = { iss?: string; sub?: string; aud?: string | string[]; exp?: number; iat?: number; nonce?: string; name?: string; preferred_username?: string; email?: string };
 
+function isHttpsEndpoint(value: string | undefined): value is string {
+  try {
+    const url = new URL(value || '');
+    return url.protocol === 'https:' && !url.username && !url.password && !url.hash;
+  } catch {
+    return false;
+  }
+}
+
 function b64urlBytes(value: string): Uint8Array {
   const padded = value.replaceAll('-', '+').replaceAll('_', '/') + '='.repeat((4 - value.length % 4) % 4);
   const binary = atob(padded);
@@ -26,7 +35,7 @@ export async function fetchDiscovery(issuer = VOIDID_ISSUER, fetcher: typeof fet
   const response = await fetcher(`${issuer}/.well-known/openid-configuration`, { headers: { accept: 'application/json' } });
   if (!response.ok) throw new Error('OIDC_DISCOVERY_FAILED');
   const discovery = await response.json() as Partial<Discovery>;
-  if (discovery.issuer !== issuer || !discovery.authorization_endpoint || !discovery.token_endpoint || !discovery.jwks_uri) throw new Error('OIDC_DISCOVERY_INVALID');
+  if (discovery.issuer !== issuer || !isHttpsEndpoint(discovery.authorization_endpoint) || !isHttpsEndpoint(discovery.token_endpoint) || !isHttpsEndpoint(discovery.jwks_uri) || (discovery.userinfo_endpoint !== undefined && !isHttpsEndpoint(discovery.userinfo_endpoint))) throw new Error('OIDC_DISCOVERY_INVALID');
   return discovery as Discovery;
 }
 
