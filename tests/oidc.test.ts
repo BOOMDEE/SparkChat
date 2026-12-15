@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { fetchDiscovery, pkceChallenge, verifyIdToken } from '../src/worker/oidc.js';
+import { fetchDiscovery, pkceChallenge, verifyIdToken, VOIDID_ISSUER, VOIDID_REDIRECT_URI } from '../src/worker/oidc.js';
 
 describe('OIDC helpers', () => {
+  it('uses the production SparkChat callback exactly', () => {
+    expect(VOIDID_ISSUER).toBe('https://account.boomdee.dpdns.org/api/auth');
+    expect(VOIDID_REDIRECT_URI).toBe('https://sparkchat.boomdee.dpdns.org/api/auth/voidid/callback');
+  });
   it('uses discovery and validates the configured issuer and required endpoints', async () => {
     const response = await fetchDiscovery('https://issuer.example.test', async () => new Response(JSON.stringify({
       issuer: 'https://issuer.example.test', authorization_endpoint: 'https://issuer.example.test/authorize', token_endpoint: 'https://issuer.example.test/token', userinfo_endpoint: 'https://issuer.example.test/userinfo', jwks_uri: 'https://issuer.example.test/jwks',

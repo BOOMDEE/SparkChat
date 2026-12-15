@@ -6,9 +6,9 @@ SparkChat 的 VoidID 入口使用服务端 authorization-code + PKCE。Worker �
 
 - `VOIDID_CLIENT_ID`：VoidID 管理员注册的 client ID。
 - `VOIDID_CLIENT_SECRET`：仅 Worker secret，绝不注入前端、localStorage 或响应。
-- `VOIDID_REDIRECT_URI`：必须与 VoidID client 注册值逐字一致，通常为 `https://<SparkChat-host>/api/auth/voidid/callback`。
+- `VOIDID_REDIRECT_URI`：必须逐字设置为 `https://sparkchat.boomdee.dpdns.org/api/auth/voidid/callback`，并与 VoidID client 注册值完全一致；Worker 会拒绝其他回调值。
 
-可选前端构建变量 `VITE_VOIDID_ENABLED=false` 可隐藏主入口；配置缺失或 discovery/network 失败会回到标准 SparkChat ID/密码表单。标准登录、注册始终保留。
+可选前端构建变量 `VITE_VOIDID_ENABLED=false` 可隐藏主入口；配置缺失或 discovery/network 失败会回到标准 SparkChat ID/密码表单。标准登录、注册始终保留。前端不接收 client ID 或 client secret。
 
 ## 未映射身份的明确绑定流程
 

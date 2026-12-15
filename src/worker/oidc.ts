@@ -1,4 +1,5 @@
 export const VOIDID_ISSUER = 'https://account.boomdee.dpdns.org/api/auth';
+export const VOIDID_REDIRECT_URI = 'https://sparkchat.boomdee.dpdns.org/api/auth/voidid/callback';
 export const OIDC_STATE_COOKIE = 'sparkchat_oidc_state';
 export const OIDC_NONCE_COOKIE = 'sparkchat_oidc_nonce';
 export const OIDC_VERIFIER_COOKIE = 'sparkchat_oidc_verifier';

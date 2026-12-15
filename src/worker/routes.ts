@@ -14,7 +14,7 @@ import {
   getPrivacy, groupMemberStatus, isBlockedEitherWay, mayView, type PrivacyRow,
 } from './policy.js';
 import { dispatchWebhook, safeWebhookUrl } from './webhook.js';
-import { bindingCookie, clearBindingCookie, clearOidcCookie, fetchDiscovery, OIDC_BINDING_COOKIE, OIDC_NONCE_COOKIE, OIDC_STATE_COOKIE, OIDC_VERIFIER_COOKIE, oidcCookie, pkceChallenge, randomUrlSafe, readCookie as readOidcCookie, verifyIdToken, VOIDID_ISSUER } from './oidc.js';
+import { bindingCookie, clearBindingCookie, clearOidcCookie, fetchDiscovery, OIDC_BINDING_COOKIE, OIDC_NONCE_COOKIE, OIDC_STATE_COOKIE, OIDC_VERIFIER_COOKIE, oidcCookie, pkceChallenge, randomUrlSafe, readCookie as readOidcCookie, verifyIdToken, VOIDID_ISSUER, VOIDID_REDIRECT_URI } from './oidc.js';
 
 const COOKIE = 'sparkchat_session';
 const MAX_ATTACHMENT = 20 * 1024 * 1024;
@@ -156,7 +156,7 @@ function security(response: Response) {
   if (!headers.has('content-security-policy')) headers.set('content-security-policy', "default-src 'none'; frame-ancestors 'none'");
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
-function oidcConfigured(env: Env): env is Env & { VOIDID_CLIENT_ID: string; VOIDID_CLIENT_SECRET: string; VOIDID_REDIRECT_URI: string } { return Boolean(env.VOIDID_CLIENT_ID && env.VOIDID_CLIENT_SECRET && env.VOIDID_REDIRECT_URI); }
+function oidcConfigured(env: Env): env is Env & { VOIDID_CLIENT_ID: string; VOIDID_CLIENT_SECRET: string; VOIDID_REDIRECT_URI: string } { return Boolean(env.VOIDID_CLIENT_ID && env.VOIDID_CLIENT_SECRET && env.VOIDID_REDIRECT_URI === VOIDID_REDIRECT_URI); }
 function oidcFailure(url: URL, code: string): Response { const target = new URL('/', url.origin); target.searchParams.set('auth_error', code); return Response.redirect(target, 303); }
 function appendCookies(response: Response, cookies: string[]): Response { const headers = new Headers(response.headers); for (const cookie of cookies) headers.append('set-cookie', cookie); return new Response(response.body, { status: response.status, headers }); }
 async function createSession(ctx: Ctx, userId: string): Promise<Response> { const token = newSessionToken(); const tokenHash = await hashToken(token); const expires = new Date(Date.now() + 604800000).toISOString(); await run(ctx.env.DB, 'INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)', tokenHash, userId, expires); return security(reply({ user: await selfUser({ ...ctx, userId }) }, 200, { 'set-cookie': setSessionCookie(token, ctx.url) })); }
