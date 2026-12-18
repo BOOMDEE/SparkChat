@@ -5,12 +5,16 @@ import uploadStateMigration from '../migrations/0002_media_upload_state.sql?raw'
 import e2eeMigration from '../migrations/0003_end_to_end_encryption.sql?raw';
 import webhookMigration from '../migrations/0004_webhooks.sql?raw';
 import messageInteractionsMigration from '../migrations/0005_message_interactions.sql?raw';
+import oidcIdentityMigration from '../migrations/0006_oidc_identity.sql?raw';
+import oidcBindingMigration from '../migrations/0007_oidc_binding.sql?raw';
 import workerEntry from '../src/worker.js';
 import type { D1Database, Env, R2Bucket } from '../src/worker/platform.js';
 import { t } from '../src/client/i18n.js';
 import { createIdentity, decryptAttachment, encryptAttachment, openMessageForUser, sealMessage, type LocalIdentity } from '../src/client/e2ee.js';
 import type { ConversationKeys, SelfUser } from '../src/client/types.js';
 import type { EncryptedMessage } from '../src/shared/e2ee.js';
+import { hashToken } from '../src/worker/domain.js';
+import { OIDC_NONCE_COOKIE, OIDC_STATE_COOKIE, OIDC_VERIFIER_COOKIE, VOIDID_HEALTH_URL, VOIDID_ISSUER, VOIDID_REDIRECT_URI } from '../src/worker/oidc.js';
 
 const origin = 'https://sparkchat.test';
 const runtimeEnv = env as unknown as Env;
@@ -118,6 +122,8 @@ beforeAll(async () => {
   await db.batch(e2eeMigration.split(';').map((sql)=>sql.trim()).filter(Boolean).map((sql)=>db.prepare(sql)));
   await db.batch(webhookMigration.split(';').map((sql)=>sql.trim()).filter(Boolean).map((sql)=>db.prepare(sql)));
   await db.batch(messageInteractionsMigration.split(';').map((sql)=>sql.trim()).filter(Boolean).map((sql)=>db.prepare(sql)));
+  await db.batch(oidcIdentityMigration.split(';').map((sql)=>sql.trim()).filter(Boolean).map((sql)=>db.prepare(sql)));
+  await db.batch(oidcBindingMigration.split(';').map((sql)=>sql.trim()).filter(Boolean).map((sql)=>db.prepare(sql)));
   const migrated = await db.prepare('SELECT upload_state FROM media WHERE id=?').bind(legacyMediaId).first<{ upload_state: string }>();
   legacyMediaMigrationPreserved = migrated?.upload_state === 'ready';
   await db.prepare('DELETE FROM media WHERE id=?').bind(legacyMediaId).run();
@@ -131,6 +137,8 @@ it('applies forward media and E2EE migrations without losing existing D1 rows', 
 beforeEach(async () => {
   const cleanup = [
     'DELETE FROM rate_limits',
+    'DELETE FROM oidc_binding_transactions',
+    'DELETE FROM oidc_identities',
     'DELETE FROM message_media',
     'DELETE FROM messages',
     'DELETE FROM group_invites',
@@ -690,5 +698,235 @@ describe('SparkChat on Cloudflare Workers', () => {
     expect(t('brand', 'zh-CN')).toBe('SparkChat');
     expect(t('directInfo', 'en-US')).toContain('Friendships apply only on this server');
     expect(t('directInfo', 'zh-CN')).toContain('仅属于当前服务器');
+  });
+});
+
+
+describe('VoidID availability gate', () => {
+  type VoidIdConfig = Pick<Env, 'VOIDID_CLIENT_ID' | 'VOIDID_CLIENT_SECRET' | 'VOIDID_REDIRECT_URI'>;
+  function configuredEnv(overrides: Partial<VoidIdConfig> = {}): Env {
+    const config: VoidIdConfig = {
+      VOIDID_CLIENT_ID: 'sparkchat-test-client',
+      VOIDID_CLIENT_SECRET: 'test-only-secret',
+      VOIDID_REDIRECT_URI,
+      ...overrides,
+    };
+    return new Proxy(runtimeEnv, {
+      get(target, property, receiver) {
+        if (property === 'VOIDID_CLIENT_ID' || property === 'VOIDID_CLIENT_SECRET' || property === 'VOIDID_REDIRECT_URI') return config[property];
+        return Reflect.get(target, property, receiver);
+      },
+    }) as Env;
+  }
+  const discovery = {
+    issuer: VOIDID_ISSUER,
+    authorization_endpoint: `${VOIDID_ISSUER}/oauth2/authorize`,
+    token_endpoint: `${VOIDID_ISSUER}/oauth2/token`,
+    userinfo_endpoint: `${VOIDID_ISSUER}/oauth2/userinfo`,
+    jwks_uri: `${VOIDID_ISSUER}/jwks`,
+  };
+  async function availability(clientEnv: Env) {
+    const response = await new Client(clientEnv).get('/api/auth/voidid/availability');
+    return { response, body: await response.json() as { available: boolean } };
+  }
+
+  it('fails closed without every required configuration value and skips network probes', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const incomplete = [
+        configuredEnv({ VOIDID_CLIENT_ID: undefined }),
+        configuredEnv({ VOIDID_CLIENT_SECRET: '' }),
+        configuredEnv({ VOIDID_REDIRECT_URI: 'https://sparkchat.boomdee.dpdns.org/wrong-callback' }),
+        configuredEnv({ VOIDID_CLIENT_ID: undefined, VOIDID_CLIENT_SECRET: undefined, VOIDID_REDIRECT_URI: undefined }),
+      ];
+      for (const clientEnv of incomplete) {
+        const { response, body } = await availability(clientEnv);
+        expect(response.status).toBe(200);
+        expect(body).toEqual({ available: false });
+        expect(response.headers.get('cache-control')).toBe('no-store');
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('returns available only when discovery and the VoidNexus health response are valid', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === VOIDID_HEALTH_URL) return new Response(JSON.stringify({ ok: true, service: 'VoidNexus', identity: 'VoidID' }), { status: 200 });
+      return new Response(JSON.stringify(discovery), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const { response, body } = await availability(configuredEnv());
+      expect(response.status).toBe(200);
+      expect(body).toEqual({ available: true });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('hides the VoidID option when health or discovery is unavailable', async () => {
+    const failingHealthFetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === VOIDID_HEALTH_URL) return new Response(JSON.stringify({ ok: false }), { status: 503 });
+      return new Response(JSON.stringify(discovery), { status: 200 });
+    });
+    vi.stubGlobal('fetch', failingHealthFetch);
+    try {
+      expect((await availability(configuredEnv())).body).toEqual({ available: false });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    const failingDiscoveryFetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === VOIDID_HEALTH_URL) return new Response(JSON.stringify({ ok: true, service: 'VoidNexus', identity: 'VoidID' }), { status: 200 });
+      return new Response('{}', { status: 502 });
+    });
+    vi.stubGlobal('fetch', failingDiscoveryFetch);
+    try {
+      expect((await availability(configuredEnv())).body).toEqual({ available: false });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('explicit VoidID binding', () => {
+  async function pending(client: Client, subject: string, status = 'pending', expires = new Date(Date.now() + 600000).toISOString()) {
+    const token = `binding-token-${crypto.randomUUID()}`;
+    await db.prepare('INSERT INTO oidc_binding_transactions(id,browser_hash,issuer,subject,status,expires_at) VALUES(?,?,?,?,?,?)')
+      .bind(crypto.randomUUID().replaceAll('-', ''), await hashToken(token), 'https://account.boomdee.dpdns.org/api/auth', subject, status, expires).run();
+    client.cookie = `sparkchat_oidc_binding=${token}`;
+    return token;
+  }
+  it('does not auto-link an unbound OIDC subject by email and keeps the existing SparkChat session pending explicit binding', async () => {
+    const clientId = 'sparkchat-test-client';
+    const clientSecret = 'test-only-secret';
+    const oidcEnv = new Proxy(runtimeEnv, {
+      get(target, property, receiver) {
+        if (property === 'VOIDID_CLIENT_ID') return clientId;
+        if (property === 'VOIDID_CLIENT_SECRET') return clientSecret;
+        if (property === 'VOIDID_REDIRECT_URI') return VOIDID_REDIRECT_URI;
+        return Reflect.get(target, property, receiver);
+      },
+    }) as Env;
+    const registered = await register(`emailbind${registrationSequence}`);
+    const existing = await account(registered);
+    const sessionsBefore = await db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE user_id=?').bind(existing.cryptoUserId).first<{ count: number }>();
+    const subject = `email-claim-${registrationSequence}`;
+    const nonce = `nonce-${registrationSequence}`;
+    const state = `state-${registrationSequence}`;
+    const keyPair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']) as CryptoKeyPair;
+    const jwk = await crypto.subtle.exportKey('jwk', keyPair.publicKey) as JsonWebKey & { kid?: string };
+    jwk.kid = 'test-key';
+    const encode = (value: unknown) => {
+      const bytes = new TextEncoder().encode(JSON.stringify(value));
+      let binary = '';
+      for (const byte of bytes) binary += String.fromCharCode(byte);
+      return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+    };
+    const encodeBytes = (bytes: Uint8Array) => {
+      let binary = '';
+      for (const byte of bytes) binary += String.fromCharCode(byte);
+      return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+    };
+    const signingInput = `${encode({ alg: 'ES256', kid: jwk.kid, typ: 'JWT' })}.${encode({
+      iss: VOIDID_ISSUER, sub: subject, aud: clientId, exp: Math.floor(Date.now() / 1000) + 300,
+      iat: Math.floor(Date.now() / 1000), nonce, email: 'shared@example.test', email_verified: true,
+    })}`;
+    const signature = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, keyPair.privateKey, new TextEncoder().encode(signingInput)));
+    const idToken = `${signingInput}.${encodeBytes(signature)}`;
+    const discovery = {
+      issuer: VOIDID_ISSUER,
+      authorization_endpoint: `${VOIDID_ISSUER}/oauth2/authorize`,
+      token_endpoint: `${VOIDID_ISSUER}/oauth2/token`,
+      userinfo_endpoint: `${VOIDID_ISSUER}/oauth2/userinfo`,
+      jwks_uri: `${VOIDID_ISSUER}/jwks`,
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === `${VOIDID_ISSUER}/.well-known/openid-configuration`) return new Response(JSON.stringify(discovery), { status: 200 });
+      if (url === discovery.token_endpoint) return new Response(JSON.stringify({ id_token: idToken, access_token: 'test-access-token', token_type: 'Bearer' }), { status: 200 });
+      if (url === discovery.jwks_uri) return new Response(JSON.stringify({ keys: [jwk] }), { status: 200 });
+      if (url === discovery.userinfo_endpoint) return new Response(JSON.stringify({ sub: subject, email: 'shared@example.test' }), { status: 200 });
+      return new Response('unexpected URL', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const browser = new Client(oidcEnv);
+      browser.cookie = `${registered.cookie}; ${OIDC_STATE_COOKIE}=${state}; ${OIDC_NONCE_COOKIE}=${nonce}; ${OIDC_VERIFIER_COOKIE}=test-verifier`;
+      const response = await browser.get(`/api/auth/voidid/callback?state=${state}&code=test-code`);
+      expect(response.status).toBe(303);
+      const destination = new URL(response.headers.get('location') || '/', origin);
+      expect(destination.searchParams.get('auth_bind')).toBe('1');
+      expect(destination.searchParams.has('auth_error')).toBe(false);
+      expect(response.headers.get('set-cookie') || '').not.toMatch(/sparkchat_session=/);
+      expect(await db.prepare('SELECT user_id FROM oidc_identities WHERE issuer=? AND subject=?').bind(VOIDID_ISSUER, subject).first()).toBeNull();
+      const pendingBinding = await db.prepare('SELECT user_id,status FROM oidc_binding_transactions WHERE issuer=? AND subject=?').bind(VOIDID_ISSUER, subject).first<{ user_id: string | null; status: string }>();
+      expect(pendingBinding).toEqual({ user_id: null, status: 'pending' });
+      const sessionsAfter = await db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE user_id=?').bind(existing.cryptoUserId).first<{ count: number }>();
+      expect(sessionsAfter?.count).toBe(sessionsBefore?.count);
+      expect((await registered.get('/api/me')).status).toBe(200);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+  it('requires password re-authentication and explicit confirmation, then preserves the existing account data', async () => {
+    const old = await register(`bindold${registrationSequence}`);
+    const oldAccount = await account(old);
+    const transaction = await pending(new Client(), `subject-${registrationSequence}`);
+    const browser = new Client(); browser.cookie = `sparkchat_oidc_binding=${transaction}`;
+    expect((await browser.post('/api/auth/voidid/bind/reauth', { username: oldAccount.username, password: 'wrong-password' })).status).toBe(401);
+    expect((await browser.post('/api/auth/voidid/bind/confirm', {})).status).toBe(409);
+    expect((await browser.post('/api/auth/voidid/bind/reauth', { username: oldAccount.username, password: 'correct-horse-battery-staple' })).status).toBe(200);
+    expect((await browser.post('/api/auth/voidid/bind/confirm', {})).status).toBe(200);
+    const mapped = await db.prepare('SELECT user_id FROM oidc_identities WHERE subject=?').bind(`subject-${registrationSequence}`).first<{user_id:string}>();
+    expect(mapped?.user_id).toBe(oldAccount.cryptoUserId);
+    expect((await browser.get('/api/me')).status).toBe(200);
+    expect((await browser.get('/api/me').then((r)=>r.json()) as {user:{username:string}}).user.username).toBe(oldAccount.username);
+  });
+  it('preserves the active session and cookie when a logged-in user confirms binding', async () => {
+    const current = await register(`bindsession${registrationSequence}`);
+    const currentAccount = await account(current);
+    const before = await db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE user_id=?').bind(currentAccount.cryptoUserId).first<{count:number}>();
+    const browser = new Client();
+    const token = await pending(browser, `session-${registrationSequence}`);
+    browser.cookie = `${current.cookie}; sparkchat_oidc_binding=${token}`;
+    expect((await browser.post('/api/auth/voidid/bind/reauth', { username: currentAccount.username, password: 'correct-horse-battery-staple' })).status).toBe(200);
+    const confirmed = await browser.post('/api/auth/voidid/bind/confirm', {});
+    expect(confirmed.status).toBe(200);
+    expect(confirmed.headers.get('set-cookie')).not.toMatch(/sparkchat_session=/);
+    expect((await current.get('/api/me')).status).toBe(200);
+    expect((await current.get('/api/me').then((r)=>r.json()) as {user:{username:string}}).user.username).toBe(currentAccount.username);
+    const after = await db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE user_id=?').bind(currentAccount.cryptoUserId).first<{count:number}>();
+    expect(after?.count).toBe(before?.count);
+  });
+  it('does not write on cancellation or unconfirmed re-authentication', async () => {
+    const client = new Client(); const token = await pending(client, `cancel-${registrationSequence}`);
+    expect((await client.post('/api/auth/voidid/bind/cancel', {})).status).toBe(204);
+    expect(await db.prepare('SELECT COUNT(*) AS count FROM oidc_identities WHERE subject=?').bind(`cancel-${registrationSequence}`).first<{count:number}>()).toMatchObject({count:0});
+    expect((await client.post('/api/auth/voidid/bind/confirm', {})).status).toBe(401);
+    expect(token).toBeTruthy();
+  });
+  it('rejects an already-bound subject and a second binding for the same user without overwriting either mapping', async () => {
+    const firstClient = await register(`bindfirst${registrationSequence}`); const secondClient = await register(`bindsecond${registrationSequence}`);
+    const firstUser = await account(firstClient); const secondUser = await account(secondClient);
+    await db.prepare('INSERT INTO oidc_identities(issuer,subject,user_id) VALUES(?,?,?)').bind('https://account.boomdee.dpdns.org/api/auth', `occupied-${registrationSequence}`, firstUser.cryptoUserId).run();
+    const browser = new Client(); const token = await pending(browser, `occupied-${registrationSequence}`, 'reauthenticated');
+    await db.prepare('UPDATE oidc_binding_transactions SET user_id=? WHERE browser_hash=?').bind(secondUser.cryptoUserId, await hashToken(token)).run();
+    expect((await browser.post('/api/auth/voidid/bind/confirm', {})).status).toBe(409);
+    const count = await db.prepare('SELECT COUNT(*) AS count FROM oidc_identities WHERE subject=?').bind(`occupied-${registrationSequence}`).first<{count:number}>();
+    expect(count?.count).toBe(1);
+  });
+  it('rejects expired and replayed pending transactions', async () => {
+    const expired = new Client(); await pending(expired, `expired-${registrationSequence}`, 'pending', new Date(Date.now() - 1000).toISOString());
+    expect((await expired.post('/api/auth/voidid/bind/reauth', { username: 'nobody', password: 'wrong' })).status).toBe(410);
+    const replayUser = await register(`replayuser${registrationSequence}`); const replayAccount = await account(replayUser);
+    const live = new Client(); await pending(live, `replay-${registrationSequence}`, 'reauthenticated');
+    await db.prepare('UPDATE oidc_binding_transactions SET user_id=? WHERE subject=?').bind(replayAccount.cryptoUserId, `replay-${registrationSequence}`).run();
+    expect((await live.post('/api/auth/voidid/bind/confirm', {})).status).toBe(200);
+    expect((await live.post('/api/auth/voidid/bind/confirm', {})).status).toBe(401);
   });
 });

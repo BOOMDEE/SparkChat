@@ -40,6 +40,9 @@ export interface Env {
   DB: D1Database;
   MEDIA: R2Bucket;
   ASSETS: { fetch(request: Request): Promise<Response> };
+  VOIDID_CLIENT_ID?: string;
+  VOIDID_CLIENT_SECRET?: string;
+  VOIDID_REDIRECT_URI?: string;
 }
 
 export interface UserRow {

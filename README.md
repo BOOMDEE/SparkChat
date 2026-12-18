@@ -142,6 +142,8 @@ Workers runtime 测试覆盖注册/密钥身份、私聊密文与签名篡改拒
 
 Apache License 2.0，版权署名 **尹嘉骐**。完整文本见 [`LICENSE`](LICENSE)。
 
+认证页复用了公开 ThreeUI Community 的 Dot Border Button DOM/CSS 源码（MIT，Copyright (c) 2026 Meng To），并保留原生 React `<button>` 的表单、键盘、焦点、禁用和辅助技术语义。来源与完整 MIT 署名见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)；未使用 Pro/Beta 源码。
+
 ---
 
 # SparkChat (English)
@@ -173,6 +175,7 @@ Apache License 2.0，版权署名 **尹嘉骐**。完整文本见 [`LICENSE`](LI
 
 - **Single-server scope:** Search, friendships, direct messages, and groups are local to one instance. There is no federation, cross-server friending, or cross-server discovery.
 - **User-chosen account:** Register with a unique SparkChat ID, nickname, and password. IDs are 3–32 lowercase ASCII letters, digits, or underscores and immutable after creation; nicknames are 1–40 characters; passwords are 12–128 characters. No email is collected and password recovery is unavailable.
+- **Optional VoidID sign-in:** The sign-in screen shows VoidID only after the same-origin `/api/auth/voidid/availability` endpoint confirms that all Worker configuration is present and the Worker has successfully checked VoidNexus health and OIDC discovery. The browser never fetches VoidNexus cross-origin, so this check does not depend on CORS; missing configuration or an unavailable/invalid service keeps VoidID hidden while local SparkChat ID/password login and registration remain available. The Worker requires the exact callback `https://sparkchat.boomdee.dpdns.org/api/auth/voidid/callback`; authentication uses authorization-code PKCE (S256) with `openid profile email`. This client does not dynamically register clients, expose secrets, or merge accounts by email; an unmapped identity must be explicitly bound after fresh SparkChat password re-authentication and user confirmation.
 - **Separate SparkCall profile:** The SparkCall username is independent from the SparkChat ID and nickname. Links use the fixed `https://call.eg.com/makecall/<SparkCall username>` host/path; the username is encoded as one path segment. SparkChat only opens the external page and does not carry calls.
 - **Granular privacy:** Independently control ID display, ID discovery, nickname, avatar, SparkCall username, presence, and friend-list scope; configure direct messages, friend requests, and group invites separately. The Worker enforces these rules.
 - **Friendship and blocking:** Requests require acceptance. Blocking takes precedence, ends the friendship, cancels pending requests/invites, and prevents direct messages and later invitations. Unblocking does not restore friendship.
@@ -287,3 +290,5 @@ See [`AGENTS.md`](AGENTS.md) for product boundaries and coding-agent guidance, [
 ## License
 
 Apache License 2.0, copyright **尹嘉骐**. See [`LICENSE`](LICENSE) for the complete text.
+
+The auth screen adapts the public ThreeUI Community Dot Border Button DOM/CSS source (MIT, Copyright (c) 2026 Meng To) while retaining native React `<button>` form, keyboard, focus, disabled, and assistive-technology semantics. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for source and the complete MIT attribution; no Pro/Beta source is used.

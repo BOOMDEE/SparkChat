@@ -1,0 +1,14 @@
+import { useState, type FormEvent } from 'react';
+import { KeyRound, ShieldCheck } from 'lucide-react';
+import { api, ApiFailure } from '../api.js';
+import { t, type Locale } from '../i18n.js';
+import { DotBorderButton, Field, Notice } from './ui.js';
+
+export function VoidIdBinding({ locale, onComplete, onCancel }: { locale: Locale; onComplete: (user: any) => void; onCancel: () => void }) {
+  const [username, setUsername] = useState(''); const [password, setPassword] = useState('');
+  const [reauthenticated, setReauthenticated] = useState(false); const [busy, setBusy] = useState(false); const [error, setError] = useState('');
+  async function reauth(event: FormEvent) { event.preventDefault(); setBusy(true); setError(''); try { await api('/api/auth/voidid/bind/reauth', { method: 'POST', body: { username, password } }); setPassword(''); setReauthenticated(true); } catch (cause) { setError(cause instanceof ApiFailure && cause.code === 'INVALID_CREDENTIALS' ? t('invalidCredentials', locale) : t('oidcBindingFailed', locale)); } finally { setBusy(false); } }
+  async function confirm() { setBusy(true); setError(''); try { const result = await api<{user:any}>('/api/auth/voidid/bind/confirm', { method: 'POST', body: {} }); onComplete(result.user); } catch { setError(t('oidcBindingFailed', locale)); setBusy(false); } }
+  async function cancel() { setBusy(true); try { await api('/api/auth/voidid/bind/cancel', { method: 'POST', body: {} }); } finally { onCancel(); } }
+  return <div className="auth-shell"><main className="auth-main"><section className="auth-card binding-card" aria-labelledby="binding-title"><div className="panel-title"><ShieldCheck size={20}/><h1 id="binding-title">{t('oidcBindingTitle', locale)}</h1></div><p className="form-help">{t('oidcBindingExplain', locale)}</p>{error && <Notice>{error}</Notice>}{!reauthenticated ? <form onSubmit={reauth} className="auth-form"><Field label={t('id', locale)} value={username} onChange={e=>setUsername(e.target.value)} autoComplete="username" required/><Field label={t('password', locale)} value={password} onChange={e=>setPassword(e.target.value)} type="password" autoComplete="current-password" required/><DotBorderButton type="submit" disabled={busy}><KeyRound size={16}/>{busy ? t('loading', locale) : t('reauthenticate', locale)}</DotBorderButton></form> : <><p className="notice-card">{t('oidcBindingReady', locale)}</p><div className="webhook-actions"><DotBorderButton type="button" onClick={()=>void confirm()} disabled={busy}>{busy ? t('loading', locale) : t('confirmBinding', locale)}</DotBorderButton><button className="auth-switch focus-ring" type="button" onClick={()=>void cancel()} disabled={busy}>{t('cancel', locale)}</button></div></>}<button className="auth-switch focus-ring" type="button" onClick={()=>void cancel()} disabled={busy}>{t('oidcBindingCancel', locale)}</button></section></main></div>;
+}

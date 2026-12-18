@@ -2,12 +2,19 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { t } from '../i18n.js';
-import { Button, Field, NavButton } from './ui.js';
+import { Button, DotBorderButton, Field, NavButton } from './ui.js';
 
 describe('shared client UI', () => {
   it('defaults shared buttons to non-submit behavior', () => {
     const markup = renderToStaticMarkup(createElement(Button, null, 'Cancel'));
     expect(markup).toContain('type="button"');
+  });
+
+  it('keeps the dot-border adaptation as a native accessible button', () => {
+    const markup = renderToStaticMarkup(createElement(DotBorderButton, { type: 'submit', disabled: true, children: 'Continue' }));
+    expect(markup).toContain('<button type="submit" disabled="" class="dot-border-button focus-ring');
+    expect(markup).toContain('>Continue</button>');
+    expect(markup.match(/aria-hidden="true"/g)?.length).toBe(8);
   });
 
   it('associates helper text with its form field', () => {

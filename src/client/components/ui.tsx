@@ -4,6 +4,27 @@ export function Button({ children, kind = 'secondary', type = 'button', classNam
   return <button type={type} className={`button button-${kind} focus-ring ${className}`} {...props}>{children}</button>;
 }
 
+/**
+ * DOM/CSS adaptation of ThreeUI Community's Dot Border Button source.
+ * Source: https://github.com/MengTo/threeui/blob/main/src/shaders/neuform-isolated/sources/dot-border-button.html
+ * Copyright (c) 2026 Meng To; MIT License. See THIRD_PARTY_NOTICES.md.
+ * The native button remains the interactive element so form, keyboard, focus,
+ * disabled and assistive-technology semantics are not replaced by decoration.
+ */
+export function DotBorderButton({ children, className = '', ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { children: ReactNode }) {
+  return <span className="dot-border-button-wrapper">
+    <span className="dot-border-button-line horizontal top" aria-hidden="true" />
+    <span className="dot-border-button-line vertical right" aria-hidden="true" />
+    <span className="dot-border-button-line horizontal bottom" aria-hidden="true" />
+    <span className="dot-border-button-line vertical left" aria-hidden="true" />
+    <span className="dot-border-button-dot top left" aria-hidden="true" />
+    <span className="dot-border-button-dot top right" aria-hidden="true" />
+    <span className="dot-border-button-dot bottom right" aria-hidden="true" />
+    <span className="dot-border-button-dot bottom left" aria-hidden="true" />
+    <button {...props} className={`dot-border-button focus-ring ${className}`}>{children}</button>
+  </span>;
+}
+
 export function Field({ label, helpText, helpTextId, className = '', ...props }: InputHTMLAttributes<HTMLInputElement> & { label: string; helpText?: string; helpTextId?: string; className?: string }) {
   const describedBy = props['aria-describedby'] ?? helpTextId;
   return <label className={`field-label ${className}`}>
