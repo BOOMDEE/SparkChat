@@ -9,7 +9,7 @@ import type { LocalIdentity, QueuedMessage } from './e2ee.js';
 import { formatDate, getLocale, setLocale, t, type Locale, type TranslationKey } from './i18n.js';
 import { AuthScreen } from './components/AuthScreen.js';
 import { VoidIdBinding } from './components/VoidIdBinding.js';
-import { isVoidIdConfigured, startVoidIdLogin } from './voidid.js';
+import { checkVoidIdAvailability, startVoidIdLogin } from './voidid.js';
 import { PersonRow, SelectRow } from './components/People.js';
 import { Avatar, Button, EmptyBlock, EmptyInline, NavButton, PageHeader } from './components/ui.js';
 import type { AuthForm, BlockedUser, ChatMessage, Conversation, ConversationKeys, FriendRequest, GroupInvite, GroupMember, Privacy, Profile, Scope, SelfUser, Tab, UserSummary, Visibility } from './types.js';
@@ -101,6 +101,7 @@ export function App() {
   const [user, setUser] = useState<SelfUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [voidIdBusy, setVoidIdBusy] = useState(false);
+  const [voidIdAvailable, setVoidIdAvailable] = useState(false);
   const [voidIdBinding, setVoidIdBinding] = useState(() => new URLSearchParams(window.location.search).get('auth_bind') === '1');
   const [cryptoIdentity,setCryptoIdentity]=useState<LocalIdentity|null>(null);
   const [cryptoReady,setCryptoReady]=useState(false);
@@ -303,6 +304,32 @@ export function App() {
     }
   }, [locale,configureCrypto]);
 
+  useEffect(() => {
+    if (authLoading || user || voidIdBinding) {
+      setVoidIdAvailable(false);
+      return undefined;
+    }
+    let active = true;
+    let checking = false;
+    const check = async () => {
+      if (checking) return;
+      checking = true;
+      const available = await checkVoidIdAvailability();
+      if (active) setVoidIdAvailable(available);
+      checking = false;
+    };
+    void check();
+    const timer = window.setInterval(() => { void check(); }, 30_000);
+    const recheckWhenVisible = () => {
+      if (document.visibilityState === 'visible') void check();
+    };
+    document.addEventListener('visibilitychange', recheckWhenVisible);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', recheckWhenVisible);
+    };
+  }, [authLoading, user?.username, voidIdBinding]);
   useEffect(() => { if (user) void refreshData(); }, [user?.username, refreshData]);
   useEffect(() => {
     if (!user) return;
@@ -494,9 +521,14 @@ export function App() {
     setVoidIdBusy(true);
     setError('');
     try {
+      const available = await checkVoidIdAvailability();
+      setVoidIdAvailable(available);
+      if (!available) return;
       await startVoidIdLogin();
     } catch {
+      setVoidIdAvailable(false);
       setError(t('voidIdUnavailable', locale));
+    } finally {
       setVoidIdBusy(false);
     }
   }
@@ -813,7 +845,7 @@ export function App() {
 
   if (authLoading) return <div className="loading-screen">{t('loading',locale)}</div>;
   if (voidIdBinding) return <VoidIdBinding locale={locale} onComplete={(nextUser)=>{ setVoidIdBinding(false); const clean=new URL(window.location.href); clean.searchParams.delete('auth_bind'); window.history.replaceState({},'',clean); setUser(nextUser); setProfileForm({nickname:nextUser.nickname,sparkCallUsername:nextUser.sparkCallUsername||''}); setPrivacy(nextUser.privacy); void configureCrypto(nextUser); }} onCancel={()=>{ setVoidIdBinding(false); const clean=new URL(window.location.href); clean.searchParams.delete('auth_bind'); window.history.replaceState({},'',clean); setError(t('oidcBindingCancelled',locale)); }} />;
-  if (!user) return <AuthScreen locale={locale} onLocale={changeLocale} onSubmit={login} busy={busy} error={error} voidIdAvailable={isVoidIdConfigured()} voidIdBusy={voidIdBusy} onVoidId={startVoidId} />;
+  if (!user) return <AuthScreen locale={locale} onLocale={changeLocale} onSubmit={login} busy={busy} error={error} voidIdAvailable={voidIdAvailable} voidIdBusy={voidIdBusy} onVoidId={startVoidId} />;
 
   return <div className="app-frame">
     <header className="app-topbar">

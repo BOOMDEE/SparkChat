@@ -14,7 +14,7 @@ import {
   getPrivacy, groupMemberStatus, isBlockedEitherWay, mayView, type PrivacyRow,
 } from './policy.js';
 import { dispatchWebhook, safeWebhookUrl } from './webhook.js';
-import { bindingCookie, clearBindingCookie, clearOidcCookie, fetchDiscovery, OIDC_BINDING_COOKIE, OIDC_NONCE_COOKIE, OIDC_STATE_COOKIE, OIDC_VERIFIER_COOKIE, oidcCookie, pkceChallenge, randomUrlSafe, readCookie as readOidcCookie, verifyIdToken, VOIDID_ISSUER, VOIDID_REDIRECT_URI } from './oidc.js';
+import { bindingCookie, clearBindingCookie, clearOidcCookie, fetchDiscovery, OIDC_BINDING_COOKIE, OIDC_NONCE_COOKIE, OIDC_STATE_COOKIE, OIDC_VERIFIER_COOKIE, oidcCookie, pkceChallenge, randomUrlSafe, readCookie as readOidcCookie, verifyIdToken, VOIDID_HEALTH_URL, VOIDID_ISSUER, VOIDID_REDIRECT_URI } from './oidc.js';
 
 const COOKIE = 'sparkchat_session';
 const MAX_ATTACHMENT = 20 * 1024 * 1024;
@@ -156,7 +156,27 @@ function security(response: Response) {
   if (!headers.has('content-security-policy')) headers.set('content-security-policy', "default-src 'none'; frame-ancestors 'none'");
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
-function oidcConfigured(env: Env): env is Env & { VOIDID_CLIENT_ID: string; VOIDID_CLIENT_SECRET: string; VOIDID_REDIRECT_URI: string } { return Boolean(env.VOIDID_CLIENT_ID && env.VOIDID_CLIENT_SECRET && env.VOIDID_REDIRECT_URI === VOIDID_REDIRECT_URI); }
+function oidcConfigured(env: Env): env is Env & { VOIDID_CLIENT_ID: string; VOIDID_CLIENT_SECRET: string; VOIDID_REDIRECT_URI: string } { return Boolean(env.VOIDID_CLIENT_ID?.trim() && env.VOIDID_CLIENT_SECRET?.trim() && env.VOIDID_REDIRECT_URI === VOIDID_REDIRECT_URI); }
+async function oidcAvailability(ctx: Ctx): Promise<Response> {
+  if (!oidcConfigured(ctx.env)) return security(reply({ available: false }));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
+  const timedFetch: typeof fetch = (input, init = {}) => fetch(input, { ...init, signal: controller.signal });
+  try {
+    const [discovery, healthResponse] = await Promise.all([
+      fetchDiscovery(VOIDID_ISSUER, timedFetch),
+      timedFetch(VOIDID_HEALTH_URL, { headers: { accept: 'application/json' }, cache: 'no-store' }),
+    ]);
+    const health = await healthResponse.json().catch(() => null) as { ok?: unknown; service?: unknown; identity?: unknown } | null;
+    const available = healthResponse.ok && health?.ok === true && health.service === 'VoidNexus' && health.identity === 'VoidID' && discovery.issuer === VOIDID_ISSUER;
+    return security(reply({ available }));
+  } catch {
+    controller.abort();
+    return security(reply({ available: false }));
+  } finally {
+    clearTimeout(timer);
+  }
+}
 function oidcFailure(url: URL, code: string): Response { const target = new URL('/', url.origin); target.searchParams.set('auth_error', code); return Response.redirect(target, 303); }
 function appendCookies(response: Response, cookies: string[]): Response { const headers = new Headers(response.headers); for (const cookie of cookies) headers.append('set-cookie', cookie); return new Response(response.body, { status: response.status, headers }); }
 async function createSession(ctx: Ctx, userId: string): Promise<Response> { const token = newSessionToken(); const tokenHash = await hashToken(token); const expires = new Date(Date.now() + 604800000).toISOString(); await run(ctx.env.DB, 'INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)', tokenHash, userId, expires); return security(reply({ user: await selfUser({ ...ctx, userId }) }, 200, { 'set-cookie': setSessionCookie(token, ctx.url) })); }
@@ -202,7 +222,9 @@ async function verifyEncryptedMessageSignature(sender:UserRow,conversationId:str
 
 export async function handleApi(request:Request, env:Env, executionContext?:ExecutionContext):Promise<Response>{
  const url=new URL(request.url); const ctx:Ctx={request,env,url,userId:null,executionContext}; try {
-  sameOrigin(ctx); ctx.userId=await authenticate(ctx); const path=url.pathname.replace(/\/$/,'')||'/'; const method=request.method;
+  sameOrigin(ctx); const path=url.pathname.replace(/\/$/,'')||'/'; const method=request.method;
+  if(path==='/api/auth/voidid/availability'&&method==='GET')return await oidcAvailability(ctx);
+  ctx.userId=await authenticate(ctx);
   if(path==='/api/health'&&method==='GET')return security(reply({ok:true}));
   if(path==='/api/auth/voidid/start'&&method==='GET')return startOidc(ctx);
   if(path==='/api/auth/voidid/callback'&&method==='GET')return callbackOidc(ctx);

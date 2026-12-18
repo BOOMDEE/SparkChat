@@ -1,5 +1,6 @@
 export const VOIDID_ISSUER = 'https://account.boomdee.dpdns.org/api/auth';
 export const VOIDID_REDIRECT_URI = 'https://sparkchat.boomdee.dpdns.org/api/auth/voidid/callback';
+export const VOIDID_HEALTH_URL = 'https://account.boomdee.dpdns.org/api/health';
 export const OIDC_STATE_COOKIE = 'sparkchat_oidc_state';
 export const OIDC_NONCE_COOKIE = 'sparkchat_oidc_nonce';
 export const OIDC_VERIFIER_COOKIE = 'sparkchat_oidc_verifier';
@@ -32,7 +33,7 @@ export function randomUrlSafe(bytes = 32): string { return b64url(crypto.getRand
 export async function pkceChallenge(verifier: string): Promise<string> { return b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)))); }
 
 export async function fetchDiscovery(issuer = VOIDID_ISSUER, fetcher: typeof fetch = fetch): Promise<Discovery> {
-  const response = await fetcher(`${issuer}/.well-known/openid-configuration`, { headers: { accept: 'application/json' } });
+  const response = await fetcher(`${issuer}/.well-known/openid-configuration`, { headers: { accept: 'application/json' }, cache: 'no-store' });
   if (!response.ok) throw new Error('OIDC_DISCOVERY_FAILED');
   const discovery = await response.json() as Partial<Discovery>;
   if (discovery.issuer !== issuer || !isHttpsEndpoint(discovery.authorization_endpoint) || !isHttpsEndpoint(discovery.token_endpoint) || !isHttpsEndpoint(discovery.jwks_uri) || (discovery.userinfo_endpoint !== undefined && !isHttpsEndpoint(discovery.userinfo_endpoint))) throw new Error('OIDC_DISCOVERY_INVALID');
