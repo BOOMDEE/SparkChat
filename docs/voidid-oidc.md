@@ -1,6 +1,6 @@
 # VoidID OIDC 配置与现有账号绑定
 
-SparkChat 的 VoidID 入口使用服务端 authorization-code + PKCE。Worker 从 `https://account.boomdee.dpdns.org/api/auth/.well-known/openid-configuration` discovery，校验 issuer、state、nonce、PKCE、JWT 签名、issuer、audience、expiry，并调用 userinfo 确认 `sub` 与 ID token 相同。成功登录复用既有 D1 `sessions` 与 `sparkchat_session` HttpOnly、SameSite cookie。
+SparkChat 的 VoidID 入口使用服务端 authorization-code + PKCE。Worker 从 `https://account.boomdee.dpdns.org/api/auth/.well-known/openid-configuration` discovery，校验 issuer、state、nonce、PKCE、JWT 签名、issuer、audience/authorized party（多 audience 时必须有匹配的 `azp`）、`exp`、`iat`，并调用 userinfo 确认 `sub` 与 ID token 相同。成功登录复用既有 D1 `sessions` 与 `sparkchat_session` HttpOnly、SameSite cookie。
 
 ## 配置与入口门控
 

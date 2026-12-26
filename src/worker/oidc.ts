@@ -9,7 +9,7 @@ export const OIDC_MAX_AGE_SECONDS = 600;
 
 type Discovery = { issuer: string; authorization_endpoint: string; token_endpoint: string; userinfo_endpoint?: string; jwks_uri: string };
 type JwtHeader = { alg?: string; kid?: string; typ?: string };
-export type OidcClaims = { iss?: string; sub?: string; aud?: string | string[]; exp?: number; iat?: number; nonce?: string; name?: string; preferred_username?: string; email?: string };
+export type OidcClaims = { iss?: string; sub?: string; aud?: string | string[]; azp?: string; exp?: number; iat?: number; nonce?: string; name?: string; preferred_username?: string; email?: string };
 
 function isHttpsEndpoint(value: string | undefined): value is string {
   try {
@@ -40,14 +40,15 @@ export async function fetchDiscovery(issuer = VOIDID_ISSUER, fetcher: typeof fet
   return discovery as Discovery;
 }
 
-function audienceMatches(aud: string | string[] | undefined, clientId: string): boolean { return Array.isArray(aud) ? aud.includes(clientId) : aud === clientId; }
+function audienceMatches(aud: string | string[] | undefined, clientId: string): boolean { return Array.isArray(aud) ? aud.length > 0 && aud.every((value) => typeof value === 'string') && aud.includes(clientId) : aud === clientId; }
 export async function verifyIdToken(token: string, expected: { issuer: string; clientId: string; nonce: string; jwks: Record<string, JsonWebKey>; now?: number }): Promise<OidcClaims> {
   const parts = token.split('.'); if (parts.length !== 3) throw new Error('OIDC_ID_TOKEN_INVALID');
   const header = b64urlJson<JwtHeader>(parts[0]); const claims = b64urlJson<OidcClaims>(parts[1]);
   if (!header.kid || !['RS256', 'ES256'].includes(header.alg || '')) throw new Error('OIDC_ID_TOKEN_ALG');
-  if (claims.iss !== expected.issuer || !claims.sub || !audienceMatches(claims.aud, expected.clientId) || claims.nonce !== expected.nonce) throw new Error('OIDC_ID_TOKEN_CLAIMS');
+  if (claims.iss !== expected.issuer || typeof claims.sub !== 'string' || !claims.sub || claims.sub.length > 255 || !audienceMatches(claims.aud, expected.clientId) || claims.nonce !== expected.nonce) throw new Error('OIDC_ID_TOKEN_CLAIMS');
+  if ((Array.isArray(claims.aud) && claims.aud.length > 1 && claims.azp !== expected.clientId) || (claims.azp !== undefined && claims.azp !== expected.clientId)) throw new Error('OIDC_ID_TOKEN_CLAIMS');
   const now = expected.now ?? Math.floor(Date.now() / 1000);
-  if (!claims.exp || claims.exp <= now || (claims.iat && claims.iat > now + 60)) throw new Error('OIDC_ID_TOKEN_EXPIRED');
+  if (typeof claims.exp !== 'number' || !Number.isFinite(claims.exp) || claims.exp <= now || typeof claims.iat !== 'number' || !Number.isFinite(claims.iat) || claims.iat > now + 60) throw new Error('OIDC_ID_TOKEN_EXPIRED');
   const jwk = expected.jwks[header.kid]; if (!jwk) throw new Error('OIDC_JWK_NOT_FOUND');
   const algorithm = header.alg === 'RS256' ? { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' } : { name: 'ECDSA', namedCurve: 'P-256' };
   const key = await crypto.subtle.importKey('jwk', jwk, algorithm, false, ['verify']);

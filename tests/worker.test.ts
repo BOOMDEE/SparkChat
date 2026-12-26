@@ -910,6 +910,78 @@ describe('explicit VoidID binding', () => {
     expect((await client.post('/api/auth/voidid/bind/confirm', {})).status).toBe(401);
     expect(token).toBeTruthy();
   });
+  it('does not write a binding or session when cancellation wins the confirmation race', async () => {
+    const user = await register(`bindrace${registrationSequence}`);
+    const userId = (await account(user)).cryptoUserId;
+    const browser = new Client();
+    const token = await pending(browser, `cancel-race-${registrationSequence}`, 'reauthenticated');
+    await db.prepare('UPDATE oidc_binding_transactions SET user_id=? WHERE browser_hash=?').bind(userId, await hashToken(token)).run();
+    const sessionsBefore = await db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE user_id=?').bind(userId).first<{count:number}>();
+    let releaseBatch!: () => void;
+    let signalBatch!: () => void;
+    const batchStarted = new Promise<void>((resolve) => { signalBatch = resolve; });
+    const batchGate = new Promise<void>((resolve) => { releaseBatch = resolve; });
+    let intercepted = false;
+    const gatedDb = new Proxy(db, {
+      get(target, property) {
+        if (property === 'batch') return async (statements: Parameters<D1Database['batch']>[0]) => {
+          if (!intercepted) { intercepted = true; signalBatch(); await batchGate; }
+          return target.batch(statements);
+        };
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const confirming = new Client({ ...runtimeEnv, DB: gatedDb });
+    confirming.cookie = `sparkchat_oidc_binding=${token}`;
+    const confirmation = confirming.post('/api/auth/voidid/bind/confirm', {});
+    await batchStarted;
+    const cancelling = new Client();
+    cancelling.cookie = `sparkchat_oidc_binding=${token}`;
+    expect((await cancelling.post('/api/auth/voidid/bind/cancel', {})).status).toBe(204);
+    releaseBatch();
+    expect((await confirmation).status).toBe(409);
+    expect(await db.prepare('SELECT COUNT(*) AS count FROM oidc_identities WHERE subject=?').bind(`cancel-race-${registrationSequence}`).first<{count:number}>()).toMatchObject({count:0});
+    expect(await db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE user_id=?').bind(userId).first<{count:number}>()).toEqual(sessionsBefore);
+  });
+  it('only confirms a reauthenticated binding once when confirmation requests race', async () => {
+    const user = await register(`bindconfirmrace${registrationSequence}`);
+    const userId = (await account(user)).cryptoUserId;
+    const transactionClient = new Client();
+    const token = await pending(transactionClient, `confirm-race-${registrationSequence}`, 'reauthenticated');
+    await db.prepare('UPDATE oidc_binding_transactions SET user_id=? WHERE browser_hash=?').bind(userId, await hashToken(token)).run();
+    const sessionsBefore = await db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE user_id=?').bind(userId).first<{count:number}>();
+    let waiting = 0;
+    let releaseBarrier!: () => void;
+    let signalBarrier!: () => void;
+    const barrierStarted = new Promise<void>((resolve) => { signalBarrier = resolve; });
+    const barrier = new Promise<void>((resolve) => { releaseBarrier = resolve; });
+    const gatedDb = new Proxy(db, {
+      get(target, property) {
+        if (property === 'batch') return async (statements: Parameters<D1Database['batch']>[0]) => {
+          waiting += 1;
+          if (waiting === 2) signalBarrier();
+          await barrier;
+          return target.batch(statements);
+        };
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const first = new Client({ ...runtimeEnv, DB: gatedDb });
+    const second = new Client({ ...runtimeEnv, DB: gatedDb });
+    first.cookie = `sparkchat_oidc_binding=${token}`;
+    second.cookie = `sparkchat_oidc_binding=${token}`;
+    const firstConfirmation = first.post('/api/auth/voidid/bind/confirm', {});
+    const secondConfirmation = second.post('/api/auth/voidid/bind/confirm', {});
+    await barrierStarted;
+    releaseBarrier();
+    const statuses = (await Promise.all([firstConfirmation, secondConfirmation])).map((response) => response.status).sort();
+    expect(statuses).toEqual([200, 409]);
+    expect(await db.prepare('SELECT COUNT(*) AS count FROM oidc_identities WHERE subject=?').bind(`confirm-race-${registrationSequence}`).first<{count:number}>()).toMatchObject({count:1});
+    const sessionsAfter = await db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE user_id=?').bind(userId).first<{count:number}>();
+    expect(sessionsAfter?.count).toBe((sessionsBefore?.count ?? 0) + 1);
+  });
   it('rejects an already-bound subject and a second binding for the same user without overwriting either mapping', async () => {
     const firstClient = await register(`bindfirst${registrationSequence}`); const secondClient = await register(`bindsecond${registrationSequence}`);
     const firstUser = await account(firstClient); const secondUser = await account(secondClient);
