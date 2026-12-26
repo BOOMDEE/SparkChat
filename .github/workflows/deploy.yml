@@ -62,6 +62,13 @@ jobs:
           D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID || vars.D1_DATABASE_ID }}
         run: node scripts/render-wrangler-config.mjs wrangler.jsonc .wrangler.generated.jsonc
 
+      - name: Verify target D1 database identity
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID || vars.D1_DATABASE_ID }}
+        run: pnpm exec wrangler d1 list --json | node scripts/verify-d1-database.mjs
+
       - name: Apply remote D1 migrations
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
