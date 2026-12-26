@@ -158,10 +158,11 @@ function security(response: Response) {
 }
 function oidcConfigured(env: Env): env is Env & { VOIDID_CLIENT_ID: string; VOIDID_CLIENT_SECRET: string; VOIDID_REDIRECT_URI: string } { return Boolean(env.VOIDID_CLIENT_ID?.trim() && env.VOIDID_CLIENT_SECRET?.trim() && env.VOIDID_REDIRECT_URI === VOIDID_REDIRECT_URI); }
 async function oidcAvailability(ctx: Ctx): Promise<Response> {
+  await limit(ctx, `oidc-availability:${requestIp(ctx)}`, 10, 60);
   if (!oidcConfigured(ctx.env)) return security(reply({ available: false }));
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 4000);
-  const timedFetch: typeof fetch = (input, init = {}) => fetch(input, { ...init, signal: controller.signal });
+  const timedFetch: typeof fetch = (input, init = {}) => fetch(input, { ...init, signal: controller.signal, redirect: 'error' });
   try {
     const [discovery, healthResponse] = await Promise.all([
       fetchDiscovery(VOIDID_ISSUER, timedFetch),
@@ -181,9 +182,109 @@ function oidcFailure(url: URL, code: string): Response { const target = new URL(
 function appendCookies(response: Response, cookies: string[]): Response { const headers = new Headers(response.headers); for (const cookie of cookies) headers.append('set-cookie', cookie); return new Response(response.body, { status: response.status, headers }); }
 function formEncode(value: string): string { return new URLSearchParams([['value', value]]).toString().slice('value='.length); }
 function basicAuth(clientId: string, clientSecret: string): string { const encoded = `${formEncode(clientId)}:${formEncode(clientSecret)}`; let binary = ''; for (const byte of new TextEncoder().encode(encoded)) binary += String.fromCharCode(byte); return `Basic ${btoa(binary)}`; }
-async function createSession(ctx: Ctx, userId: string): Promise<Response> { const token = newSessionToken(); const tokenHash = await hashToken(token); const expires = new Date(Date.now() + 604800000).toISOString(); await run(ctx.env.DB, 'INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)', tokenHash, userId, expires); return security(reply({ user: await selfUser({ ...ctx, userId }) }, 200, { 'set-cookie': setSessionCookie(token, ctx.url) })); }
-async function startOidc(ctx: Ctx): Promise<Response> { if (!oidcConfigured(ctx.env)) return oidcFailure(ctx.url, 'oidc_unavailable'); try { const discovery = await fetchDiscovery(); const state = randomUrlSafe(); const nonce = randomUrlSafe(); const verifier = randomUrlSafe(48); const target = new URL(discovery.authorization_endpoint); target.searchParams.set('client_id', ctx.env.VOIDID_CLIENT_ID); target.searchParams.set('redirect_uri', ctx.env.VOIDID_REDIRECT_URI); target.searchParams.set('response_type', 'code'); target.searchParams.set('scope', 'openid profile email'); target.searchParams.set('state', state); target.searchParams.set('nonce', nonce); target.searchParams.set('code_challenge', await pkceChallenge(verifier)); target.searchParams.set('code_challenge_method', 'S256'); return appendCookies(Response.redirect(target, 303), [oidcCookie(OIDC_STATE_COOKIE, state, ctx.url), oidcCookie(OIDC_NONCE_COOKIE, nonce, ctx.url), oidcCookie(OIDC_VERIFIER_COOKIE, verifier, ctx.url)]); } catch { return oidcFailure(ctx.url, 'oidc_unavailable'); } }
-async function callbackOidc(ctx: Ctx): Promise<Response> { if (!oidcConfigured(ctx.env)) return oidcFailure(ctx.url, 'oidc_unavailable'); const state = ctx.url.searchParams.get('state'); const code = ctx.url.searchParams.get('code'); const expectedState = readOidcCookie(ctx.request, OIDC_STATE_COOKIE); const verifier = readOidcCookie(ctx.request, OIDC_VERIFIER_COOKIE); const nonce = readOidcCookie(ctx.request, OIDC_NONCE_COOKIE); const clear = [clearOidcCookie(OIDC_STATE_COOKIE, ctx.url), clearOidcCookie(OIDC_NONCE_COOKIE, ctx.url), clearOidcCookie(OIDC_VERIFIER_COOKIE, ctx.url)]; if (!state || !expectedState || state !== expectedState || !code || !verifier || !nonce) return appendCookies(oidcFailure(ctx.url, state ? 'oidc_invalid_state' : 'oidc_cancelled'), clear); if (ctx.url.searchParams.get('error')) return appendCookies(oidcFailure(ctx.url, 'oidc_denied'), clear); try { const discovery = await fetchDiscovery(); const tokenResponse = await fetch(discovery.token_endpoint, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json', authorization: basicAuth(ctx.env.VOIDID_CLIENT_ID, ctx.env.VOIDID_CLIENT_SECRET) }, body: new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri: ctx.env.VOIDID_REDIRECT_URI, code_verifier: verifier }) }); if (!tokenResponse.ok) throw new Error('OIDC_TOKEN_FAILED'); const tokens = await tokenResponse.json() as { id_token?: string; access_token?: string; token_type?: string }; if (!tokens.id_token || !tokens.access_token) throw new Error('OIDC_TOKEN_INVALID'); const jwksResponse = await fetch(discovery.jwks_uri, { headers: { accept: 'application/json' } }); if (!jwksResponse.ok) throw new Error('OIDC_JWKS_FAILED'); const jwks = await jwksResponse.json() as { keys?: (JsonWebKey & { kid?: string })[] }; const keyMap: Record<string, JsonWebKey> = {}; for (const key of jwks.keys || []) if (key.kid) keyMap[key.kid] = key; const claims = await verifyIdToken(tokens.id_token, { issuer: VOIDID_ISSUER, clientId: ctx.env.VOIDID_CLIENT_ID, nonce, jwks: keyMap }); if (discovery.userinfo_endpoint) { const userinfo = await fetch(discovery.userinfo_endpoint, { headers: { authorization: `${tokens.token_type || 'Bearer'} ${tokens.access_token}`, accept: 'application/json' } }); if (!userinfo.ok) throw new Error('OIDC_USERINFO_FAILED'); const body = await userinfo.json() as { sub?: string }; if (body.sub !== claims.sub) throw new Error('OIDC_USERINFO_SUB'); } const mapped = await first<{ user_id: string }>(ctx.env.DB, 'SELECT user_id FROM oidc_identities WHERE issuer=? AND subject=?', VOIDID_ISSUER, claims.sub); if (!mapped) { const browserToken = randomUrlSafe(32); const browserHash = await hashToken(browserToken); const transactionId = newId(); await run(ctx.env.DB, "UPDATE oidc_binding_transactions SET status='cancelled' WHERE browser_hash=? AND status IN ('pending','reauthenticated')", browserHash); await run(ctx.env.DB, "INSERT INTO oidc_binding_transactions(id,browser_hash,issuer,subject,status,expires_at) VALUES(?,?,?,?,'pending',?)", transactionId, browserHash, VOIDID_ISSUER, claims.sub, new Date(Date.now() + 10 * 60 * 1000).toISOString()); const target = new URL('/', ctx.url.origin); target.searchParams.set('auth_bind', '1'); return appendCookies(Response.redirect(target, 303), [...clear, bindingCookie(browserToken, ctx.url)]); } if (ctx.userId && ctx.userId !== mapped.user_id) return appendCookies(oidcFailure(ctx.url, 'oidc_session_preserved'), clear); if (ctx.userId) return appendCookies(security(reply({ user: await selfUser(ctx) })), clear); return appendCookies(await createSession(ctx, mapped.user_id), clear); } catch (error) { const code = error instanceof Error && error.message.startsWith('OIDC_ID_TOKEN') ? 'oidc_invalid_token' : 'oidc_unavailable'; return appendCookies(oidcFailure(ctx.url, code), clear); } }
+async function createSession(ctx: Ctx, userId: string): Promise<Response> {
+  const token = newSessionToken();
+  const tokenHash = await hashToken(token);
+  const expires = new Date(Date.now() + 604800000).toISOString();
+  await run(ctx.env.DB, 'INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)', tokenHash, userId, expires);
+  return security(appendCookies(Response.redirect(new URL('/', ctx.url.origin), 303), [setSessionCookie(token, ctx.url)]));
+}
+async function startOidc(ctx: Ctx): Promise<Response> {
+  await limit(ctx, `oidc-start:${requestIp(ctx)}`, 10, 600);
+  if (!oidcConfigured(ctx.env)) return oidcFailure(ctx.url, 'oidc_unavailable');
+  try {
+    const discovery = await fetchDiscovery();
+    const state = randomUrlSafe();
+    const nonce = randomUrlSafe();
+    const verifier = randomUrlSafe(48);
+    const target = new URL(discovery.authorization_endpoint);
+    target.searchParams.set('client_id', ctx.env.VOIDID_CLIENT_ID);
+    target.searchParams.set('redirect_uri', ctx.env.VOIDID_REDIRECT_URI);
+    target.searchParams.set('response_type', 'code');
+    target.searchParams.set('scope', 'openid profile email');
+    target.searchParams.set('state', state);
+    target.searchParams.set('nonce', nonce);
+    target.searchParams.set('code_challenge', await pkceChallenge(verifier));
+    target.searchParams.set('code_challenge_method', 'S256');
+    return appendCookies(Response.redirect(target, 303), [
+      oidcCookie(OIDC_STATE_COOKIE, state, ctx.url),
+      oidcCookie(OIDC_NONCE_COOKIE, nonce, ctx.url),
+      oidcCookie(OIDC_VERIFIER_COOKIE, verifier, ctx.url),
+    ]);
+  } catch {
+    return oidcFailure(ctx.url, 'oidc_unavailable');
+  }
+}
+async function callbackOidc(ctx: Ctx): Promise<Response> {
+  await limit(ctx, `oidc-callback:${requestIp(ctx)}`, 10, 600);
+  if (!oidcConfigured(ctx.env)) return oidcFailure(ctx.url, 'oidc_unavailable');
+  const state = ctx.url.searchParams.get('state');
+  const code = ctx.url.searchParams.get('code');
+  const expectedState = readOidcCookie(ctx.request, OIDC_STATE_COOKIE);
+  const verifier = readOidcCookie(ctx.request, OIDC_VERIFIER_COOKIE);
+  const nonce = readOidcCookie(ctx.request, OIDC_NONCE_COOKIE);
+  const clear = [
+    clearOidcCookie(OIDC_STATE_COOKIE, ctx.url),
+    clearOidcCookie(OIDC_NONCE_COOKIE, ctx.url),
+    clearOidcCookie(OIDC_VERIFIER_COOKIE, ctx.url),
+  ];
+  if (!state || !expectedState || state !== expectedState) {
+    return appendCookies(oidcFailure(ctx.url, state ? 'oidc_invalid_state' : 'oidc_cancelled'), clear);
+  }
+  if (ctx.url.searchParams.get('error')) return appendCookies(oidcFailure(ctx.url, 'oidc_denied'), clear);
+  if (!code || !verifier || !nonce) return appendCookies(oidcFailure(ctx.url, 'oidc_invalid_state'), clear);
+  try {
+    const discovery = await fetchDiscovery();
+    const tokenResponse = await fetch(discovery.token_endpoint, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        accept: 'application/json',
+        authorization: basicAuth(ctx.env.VOIDID_CLIENT_ID, ctx.env.VOIDID_CLIENT_SECRET),
+      },
+      body: new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri: ctx.env.VOIDID_REDIRECT_URI, code_verifier: verifier }),
+      redirect: 'error',
+    });
+    if (!tokenResponse.ok) throw new Error('OIDC_TOKEN_FAILED');
+    const tokens = await tokenResponse.json() as { id_token?: string; access_token?: string; token_type?: string };
+    if (!tokens.id_token || !tokens.access_token) throw new Error('OIDC_TOKEN_INVALID');
+
+    const jwksResponse = await fetch(discovery.jwks_uri, { headers: { accept: 'application/json' }, redirect: 'error' });
+    if (!jwksResponse.ok) throw new Error('OIDC_JWKS_FAILED');
+    const jwks = await jwksResponse.json() as { keys?: (JsonWebKey & { kid?: string })[] };
+    const keyMap: Record<string, JsonWebKey> = {};
+    for (const key of jwks.keys || []) if (key.kid) keyMap[key.kid] = key;
+    const claims = await verifyIdToken(tokens.id_token, { issuer: VOIDID_ISSUER, clientId: ctx.env.VOIDID_CLIENT_ID, nonce, jwks: keyMap });
+
+    if (discovery.userinfo_endpoint) {
+      const userinfo = await fetch(discovery.userinfo_endpoint, {
+        headers: { authorization: `${tokens.token_type || 'Bearer'} ${tokens.access_token}`, accept: 'application/json' },
+        redirect: 'error',
+      });
+      if (!userinfo.ok) throw new Error('OIDC_USERINFO_FAILED');
+      const userinfoBody = await userinfo.json() as { sub?: string };
+      if (userinfoBody.sub !== claims.sub) throw new Error('OIDC_USERINFO_SUB');
+    }
+
+    const mapped = await first<{ user_id: string }>(ctx.env.DB, 'SELECT user_id FROM oidc_identities WHERE issuer=? AND subject=?', VOIDID_ISSUER, claims.sub);
+    if (!mapped) {
+      const browserToken = randomUrlSafe(32);
+      const browserHash = await hashToken(browserToken);
+      const transactionId = newId();
+      await run(ctx.env.DB, "UPDATE oidc_binding_transactions SET status='cancelled' WHERE browser_hash=? AND status IN ('pending','reauthenticated')", browserHash);
+      await run(ctx.env.DB, "INSERT INTO oidc_binding_transactions(id,browser_hash,issuer,subject,status,expires_at) VALUES(?,?,?,?,'pending',?)", transactionId, browserHash, VOIDID_ISSUER, claims.sub, new Date(Date.now() + 10 * 60 * 1000).toISOString());
+      const target = new URL('/', ctx.url.origin);
+      target.searchParams.set('auth_bind', '1');
+      return appendCookies(Response.redirect(target, 303), [...clear, bindingCookie(browserToken, ctx.url)]);
+    }
+    if (ctx.userId && ctx.userId !== mapped.user_id) return appendCookies(oidcFailure(ctx.url, 'oidc_session_preserved'), clear);
+    if (ctx.userId) return appendCookies(security(Response.redirect(new URL('/', ctx.url.origin), 303)), clear);
+    return appendCookies(await createSession(ctx, mapped.user_id), clear);
+  } catch (error) {
+    const code = error instanceof Error && error.message.startsWith('OIDC_ID_TOKEN') ? 'oidc_invalid_token' : 'oidc_unavailable';
+    return appendCookies(oidcFailure(ctx.url, code), clear);
+  }
+}
 type BindingRow = { id:string; issuer:string; subject:string; user_id:string|null; status:'pending'|'reauthenticated'|'consumed'|'cancelled'; expires_at:string };
 async function binding(ctx:Ctx):Promise<BindingRow>{ const token=readOidcCookie(ctx.request, OIDC_BINDING_COOKIE); if(!token||token.length<40||token.length>100)err(401,'OIDC_BINDING_REQUIRED'); const row=await first<BindingRow>(ctx.env.DB, 'SELECT id,issuer,subject,user_id,status,expires_at FROM oidc_binding_transactions WHERE browser_hash=?', await hashToken(token)); if(!row||Date.parse(row.expires_at)<=Date.now()||!['pending','reauthenticated'].includes(row.status)){ if(row) await run(ctx.env.DB,"UPDATE oidc_binding_transactions SET status='cancelled' WHERE id=? AND status IN ('pending','reauthenticated')",row.id); err(410,'OIDC_BINDING_EXPIRED'); } return row; }
 async function reauthenticateBinding(ctx:Ctx):Promise<Response>{ await limit(ctx,`oidc-bind-reauth:${requestIp(ctx)}`,10,600); const row=await binding(ctx); const b=parse(z.object({username:z.string().min(1).max(64),password:z.string().min(1).max(128)}).strict(),await body(ctx)); const user=await resolve(ctx,b.username); if(!user||!await verifyPassword(b.password,user.password_hash)|| (ctx.userId&&ctx.userId!==user.id))err(401,'INVALID_CREDENTIALS'); const changed=await run(ctx.env.DB,"UPDATE oidc_binding_transactions SET user_id=?,status='reauthenticated' WHERE id=? AND status='pending' AND expires_at>?",user!.id,row.id,now()); if(!changed.meta?.changes)err(409,'OIDC_BINDING_STATE_MISMATCH'); return security(reply({ready:true,username:user!.username})); }
@@ -244,8 +345,8 @@ export async function handleApi(request:Request, env:Env, executionContext?:Exec
   if(path==='/api/auth/voidid/availability'&&method==='GET')return await oidcAvailability(ctx);
   ctx.userId=await authenticate(ctx);
   if(path==='/api/health'&&method==='GET')return security(reply({ok:true}));
-  if(path==='/api/auth/voidid/start'&&method==='GET')return startOidc(ctx);
-  if(path==='/api/auth/voidid/callback'&&method==='GET')return callbackOidc(ctx);
+  if(path==='/api/auth/voidid/start'&&method==='GET')return await startOidc(ctx);
+  if(path==='/api/auth/voidid/callback'&&method==='GET')return await callbackOidc(ctx);
   if(path==='/api/auth/voidid/bind/reauth'&&method==='POST')return await reauthenticateBinding(ctx);
   if(path==='/api/auth/voidid/bind/confirm'&&method==='POST')return await confirmBinding(ctx);
   if(path==='/api/auth/voidid/bind/cancel'&&method==='POST')return await cancelBinding(ctx);

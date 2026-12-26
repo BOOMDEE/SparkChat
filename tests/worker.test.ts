@@ -14,7 +14,7 @@ import { createIdentity, decryptAttachment, encryptAttachment, openMessageForUse
 import type { ConversationKeys, SelfUser } from '../src/client/types.js';
 import type { EncryptedMessage } from '../src/shared/e2ee.js';
 import { hashToken } from '../src/worker/domain.js';
-import { OIDC_NONCE_COOKIE, OIDC_STATE_COOKIE, OIDC_VERIFIER_COOKIE, VOIDID_HEALTH_URL, VOIDID_ISSUER, VOIDID_REDIRECT_URI } from '../src/worker/oidc.js';
+import { OIDC_NONCE_COOKIE, OIDC_STATE_COOKIE, OIDC_VERIFIER_COOKIE, pkceChallenge, VOIDID_HEALTH_URL, VOIDID_ISSUER, VOIDID_REDIRECT_URI } from '../src/worker/oidc.js';
 
 const origin = 'https://sparkchat.test';
 const runtimeEnv = env as unknown as Env;
@@ -791,6 +791,100 @@ describe('VoidID availability gate', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('fails closed when the VoidNexus health endpoint redirects', async () => {
+    const redirectingHealthFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(init?.redirect).toBe('error');
+      if (String(input) === VOIDID_HEALTH_URL) throw new TypeError('redirect refused');
+      return new Response(JSON.stringify(discovery), { status: 200 });
+    });
+    vi.stubGlobal('fetch', redirectingHealthFetch);
+    try {
+      expect((await availability(configuredEnv())).body).toEqual({ available: false });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('starts the authorization-code PKCE flow with state-bound HttpOnly cookies', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      expect(init?.redirect).toBe('error');
+      return new Response(JSON.stringify(discovery), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const response = await new Client(configuredEnv()).get('/api/auth/voidid/start');
+      expect(response.status).toBe(303);
+      const authorizationUrl = new URL(response.headers.get('location') || 'https://invalid.example/');
+      const cookies = response.headers.get('set-cookie') || '';
+      const cookieValue = (name: string) => cookies.match(new RegExp(`${name}=([^;,\\s]+)`))?.[1] || null;
+      const state = cookieValue(OIDC_STATE_COOKIE);
+      const nonce = cookieValue(OIDC_NONCE_COOKIE);
+      const verifier = cookieValue(OIDC_VERIFIER_COOKIE);
+      expect(authorizationUrl.origin).toBe(new URL(discovery.authorization_endpoint).origin);
+      expect(authorizationUrl.searchParams.get('response_type')).toBe('code');
+      expect(authorizationUrl.searchParams.get('scope')).toBe('openid profile email');
+      expect(authorizationUrl.searchParams.get('redirect_uri')).toBe(VOIDID_REDIRECT_URI);
+      expect(authorizationUrl.searchParams.get('state')).toBe(state);
+      expect(authorizationUrl.searchParams.get('nonce')).toBe(nonce);
+      expect(authorizationUrl.searchParams.get('code_challenge')).toBe(await pkceChallenge(verifier || ''));
+      expect(authorizationUrl.searchParams.get('code_challenge_method')).toBe('S256');
+      expect(cookies).toContain('HttpOnly');
+      expect(cookies).toContain('SameSite=Lax');
+      expect(cookies).toContain('Secure');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('rate-limits availability, start, and callback requests per connecting IP before upstream work', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === VOIDID_HEALTH_URL) return new Response(JSON.stringify({ ok: true, service: 'VoidNexus', identity: 'VoidID' }), { status: 200 });
+      return new Response(JSON.stringify(discovery), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const clientEnv = configuredEnv();
+    const requestFrom = (path: string, ip: string) => new Client(clientEnv).request(path, { headers: { 'CF-Connecting-IP': ip } });
+    try {
+      for (let i = 0; i < 11; i++) {
+        const response = await requestFrom('/api/auth/voidid/availability', '203.0.113.20');
+        expect(response.status).toBe(i < 10 ? 200 : 429);
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(20);
+      expect((await requestFrom('/api/auth/voidid/availability', '203.0.113.21')).status).toBe(200);
+
+      for (let i = 0; i < 11; i++) {
+        const response = await requestFrom('/api/auth/voidid/start', '203.0.113.22');
+        expect(response.status).toBe(i < 10 ? 303 : 429);
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(32);
+
+      for (let i = 0; i < 11; i++) {
+        const response = await requestFrom('/api/auth/voidid/callback', '203.0.113.23');
+        expect(response.status).toBe(i < 10 ? 303 : 429);
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(32);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('classifies a valid-state authorization denial before requiring an authorization code', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const client = new Client(configuredEnv());
+      client.cookie = `${OIDC_STATE_COOKIE}=denial-state; ${OIDC_NONCE_COOKIE}=denial-nonce; ${OIDC_VERIFIER_COOKIE}=denial-verifier`;
+      const response = await client.get('/api/auth/voidid/callback?state=denial-state&error=access_denied');
+      const destination = new URL(response.headers.get('location') || '/', origin);
+      expect(response.status).toBe(303);
+      expect(destination.searchParams.get('auth_error')).toBe('oidc_denied');
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe('explicit VoidID binding', () => {
@@ -846,8 +940,12 @@ describe('explicit VoidID binding', () => {
       jwks_uri: `${VOIDID_ISSUER}/jwks`,
     };
     let tokenRequest: RequestInit | undefined;
+    let redirectingEndpoint = '';
+    const outboundOptions = new Map<string, RequestInit | undefined>();
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      outboundOptions.set(url, init);
+      if (url === redirectingEndpoint && init?.redirect === 'error') throw new TypeError('redirect refused');
       if (url === `${VOIDID_ISSUER}/.well-known/openid-configuration`) return new Response(JSON.stringify(discovery), { status: 200 });
       if (url === discovery.token_endpoint) { tokenRequest = init; return new Response(JSON.stringify({ id_token: idToken, access_token: 'test-access-token', token_type: 'Bearer' }), { status: 200 }); }
       if (url === discovery.jwks_uri) return new Response(JSON.stringify({ keys: [jwk] }), { status: 200 });
@@ -870,6 +968,9 @@ describe('explicit VoidID binding', () => {
       expect(tokenBody).toContain('code_verifier=test-verifier');
       expect(tokenBody).not.toContain('client_id');
       expect(tokenBody).not.toContain('client_secret');
+      for (const endpoint of [`${VOIDID_ISSUER}/.well-known/openid-configuration`, discovery.token_endpoint, discovery.jwks_uri, discovery.userinfo_endpoint]) {
+        expect(outboundOptions.get(endpoint)?.redirect).toBe('error');
+      }
       expect(response.status).toBe(303);
       const destination = new URL(response.headers.get('location') || '/', origin);
       expect(destination.searchParams.get('auth_bind')).toBe('1');
@@ -881,6 +982,46 @@ describe('explicit VoidID binding', () => {
       const sessionsAfter = await db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE user_id=?').bind(existing.cryptoUserId).first<{ count: number }>();
       expect(sessionsAfter?.count).toBe(sessionsBefore?.count);
       expect((await registered.get('/api/me')).status).toBe(200);
+
+      const bindingToken = (response.headers.get('set-cookie') || '').match(/sparkchat_oidc_binding=([^;,\s]+)/)?.[1];
+      expect(bindingToken).toBeTruthy();
+      const bindingBrowser = new Client(oidcEnv);
+      bindingBrowser.cookie = `${registered.cookie}; sparkchat_oidc_binding=${bindingToken}`;
+      expect((await bindingBrowser.post('/api/auth/voidid/bind/reauth', { username: existing.username, password: 'correct-horse-battery-staple' })).status).toBe(200);
+      const confirmation = await bindingBrowser.post('/api/auth/voidid/bind/confirm', {});
+      expect(confirmation.status).toBe(200);
+      expect(confirmation.headers.get('set-cookie')).not.toMatch(/sparkchat_session=/);
+      expect(await db.prepare('SELECT user_id FROM oidc_identities WHERE issuer=? AND subject=?').bind(VOIDID_ISSUER, subject).first()).toEqual({ user_id: existing.cryptoUserId });
+      expect((await registered.get('/api/me')).status).toBe(200);
+
+      const alreadySignedIn = new Client(oidcEnv);
+      alreadySignedIn.cookie = `${registered.cookie}; ${OIDC_STATE_COOKIE}=${state}; ${OIDC_NONCE_COOKIE}=${nonce}; ${OIDC_VERIFIER_COOKIE}=test-verifier`;
+      const preserved = await alreadySignedIn.get(`/api/auth/voidid/callback?state=${state}&code=existing-session-code`);
+      expect(preserved.status).toBe(303);
+      expect(preserved.headers.get('location')).toBe(`${origin}/`);
+      expect(preserved.headers.get('set-cookie')).not.toMatch(/sparkchat_session=/);
+      expect((await registered.get('/api/me')).status).toBe(200);
+
+      const nextLogin = new Client(oidcEnv);
+      nextLogin.cookie = `${OIDC_STATE_COOKIE}=${state}; ${OIDC_NONCE_COOKIE}=${nonce}; ${OIDC_VERIFIER_COOKIE}=test-verifier`;
+      const signedIn = await nextLogin.get(`/api/auth/voidid/callback?state=${state}&code=another-test-code`);
+      expect(signedIn.status).toBe(303);
+      expect(signedIn.headers.get('location')).toBe(`${origin}/`);
+      expect(signedIn.headers.get('set-cookie')).toMatch(/sparkchat_session=/);
+      const sessionToken = (signedIn.headers.get('set-cookie') || '').match(/sparkchat_session=([^;,\s]+)/)?.[1];
+      expect(sessionToken).toBeTruthy();
+      nextLogin.cookie = `sparkchat_session=${sessionToken}`;
+      expect((await nextLogin.get('/api/me').then((r) => r.json()) as { user: { username: string } }).user.username).toBe(existing.username);
+
+      for (const endpoint of [discovery.token_endpoint, discovery.jwks_uri, discovery.userinfo_endpoint]) {
+        redirectingEndpoint = endpoint;
+        const denied = new Client(oidcEnv);
+        denied.cookie = `${OIDC_STATE_COOKIE}=${state}; ${OIDC_NONCE_COOKIE}=${nonce}; ${OIDC_VERIFIER_COOKIE}=test-verifier`;
+        const failed = await denied.get(`/api/auth/voidid/callback?state=${state}&code=redirect-test`);
+        expect(failed.status).toBe(303);
+        expect(new URL(failed.headers.get('location') || '/', origin).searchParams.get('auth_error')).toBe('oidc_unavailable');
+        expect(failed.headers.get('set-cookie') || '').not.toMatch(/sparkchat_session=/);
+      }
     } finally {
       vi.unstubAllGlobals();
     }

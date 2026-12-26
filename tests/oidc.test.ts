@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { fetchDiscovery, pkceChallenge, verifyIdToken, VOIDID_ISSUER, VOIDID_REDIRECT_URI } from '../src/worker/oidc.js';
 
 describe('OIDC helpers', () => {
@@ -19,6 +19,35 @@ describe('OIDC helpers', () => {
     await expect(fetchDiscovery('https://issuer.example.test', async () => new Response(JSON.stringify({
       issuer: 'https://issuer.example.test', authorization_endpoint: 'https://issuer.example.test/authorize', token_endpoint: 'https://client:secret@issuer.example.test/token', jwks_uri: 'https://issuer.example.test/jwks',
     }), { status: 200 }))).rejects.toThrow('OIDC_DISCOVERY_INVALID');
+  });
+
+  it('rejects authorization, token, JWKS, and userinfo endpoints outside the issuer origin', async () => {
+    const valid = {
+      issuer: 'https://issuer.example.test',
+      authorization_endpoint: 'https://issuer.example.test/authorize',
+      token_endpoint: 'https://issuer.example.test/token',
+      userinfo_endpoint: 'https://issuer.example.test/userinfo',
+      jwks_uri: 'https://issuer.example.test/jwks',
+    };
+    const variants = [
+      { ...valid, authorization_endpoint: 'https://attacker.example/authorize' },
+      { ...valid, token_endpoint: 'https://attacker.example/token' },
+      { ...valid, userinfo_endpoint: 'https://attacker.example/userinfo' },
+      { ...valid, jwks_uri: 'https://attacker.example/jwks' },
+    ];
+    for (const discovery of variants) {
+      await expect(fetchDiscovery('https://issuer.example.test', async () => new Response(JSON.stringify(discovery), { status: 200 })))
+        .rejects.toThrow('OIDC_DISCOVERY_INVALID');
+    }
+  });
+
+  it('requests discovery with redirects disabled and rejects a redirect response', async () => {
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      expect(init?.redirect).toBe('error');
+      return Response.redirect('https://attacker.example/discovery', 302);
+    });
+    await expect(fetchDiscovery('https://issuer.example.test', fetcher)).rejects.toThrow('OIDC_DISCOVERY_FAILED');
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
   it('generates the RFC 7636 S256 challenge', async () => {

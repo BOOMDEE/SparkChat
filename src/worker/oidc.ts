@@ -11,10 +11,10 @@ type Discovery = { issuer: string; authorization_endpoint: string; token_endpoin
 type JwtHeader = { alg?: string; kid?: string; typ?: string };
 export type OidcClaims = { iss?: string; sub?: string; aud?: string | string[]; azp?: string; exp?: number; iat?: number; nonce?: string; name?: string; preferred_username?: string; email?: string };
 
-function isHttpsEndpoint(value: string | undefined): value is string {
+function isHttpsEndpoint(value: string | undefined, trustedOrigin?: string): value is string {
   try {
     const url = new URL(value || '');
-    return url.protocol === 'https:' && !url.username && !url.password && !url.hash;
+    return url.protocol === 'https:' && !url.username && !url.password && !url.hash && (!trustedOrigin || url.origin === trustedOrigin);
   } catch {
     return false;
   }
@@ -33,10 +33,30 @@ export function randomUrlSafe(bytes = 32): string { return b64url(crypto.getRand
 export async function pkceChallenge(verifier: string): Promise<string> { return b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)))); }
 
 export async function fetchDiscovery(issuer = VOIDID_ISSUER, fetcher: typeof fetch = fetch): Promise<Discovery> {
-  const response = await fetcher(`${issuer}/.well-known/openid-configuration`, { headers: { accept: 'application/json' }, cache: 'no-store' });
+  let issuerOrigin: string;
+  try {
+    const issuerUrl = new URL(issuer);
+    if (!isHttpsEndpoint(issuer)) throw new Error('OIDC_DISCOVERY_INVALID');
+    issuerOrigin = issuerUrl.origin;
+  } catch {
+    throw new Error('OIDC_DISCOVERY_INVALID');
+  }
+  const response = await fetcher(`${issuer}/.well-known/openid-configuration`, {
+    headers: { accept: 'application/json' },
+    cache: 'no-store',
+    redirect: 'error',
+  });
   if (!response.ok) throw new Error('OIDC_DISCOVERY_FAILED');
   const discovery = await response.json() as Partial<Discovery>;
-  if (discovery.issuer !== issuer || !isHttpsEndpoint(discovery.authorization_endpoint) || !isHttpsEndpoint(discovery.token_endpoint) || !isHttpsEndpoint(discovery.jwks_uri) || (discovery.userinfo_endpoint !== undefined && !isHttpsEndpoint(discovery.userinfo_endpoint))) throw new Error('OIDC_DISCOVERY_INVALID');
+  if (
+    discovery.issuer !== issuer ||
+    !isHttpsEndpoint(discovery.authorization_endpoint, issuerOrigin) ||
+    !isHttpsEndpoint(discovery.token_endpoint, issuerOrigin) ||
+    !isHttpsEndpoint(discovery.jwks_uri, issuerOrigin) ||
+    (discovery.userinfo_endpoint !== undefined && !isHttpsEndpoint(discovery.userinfo_endpoint, issuerOrigin))
+  ) {
+    throw new Error('OIDC_DISCOVERY_INVALID');
+  }
   return discovery as Discovery;
 }
 
