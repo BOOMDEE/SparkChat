@@ -12,15 +12,16 @@ export function Button({ children, kind = 'secondary', type = 'button', classNam
  * disabled and assistive-technology semantics are not replaced by decoration.
  */
 export function DotBorderButton({ children, className = '', ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { children: ReactNode }) {
+  const decorationStyle = { pointerEvents: 'none' } as const;
   return <span className="dot-border-button-wrapper">
-    <span className="dot-border-button-line horizontal top" aria-hidden="true" />
-    <span className="dot-border-button-line vertical right" aria-hidden="true" />
-    <span className="dot-border-button-line horizontal bottom" aria-hidden="true" />
-    <span className="dot-border-button-line vertical left" aria-hidden="true" />
-    <span className="dot-border-button-dot top left" aria-hidden="true" />
-    <span className="dot-border-button-dot top right" aria-hidden="true" />
-    <span className="dot-border-button-dot bottom right" aria-hidden="true" />
-    <span className="dot-border-button-dot bottom left" aria-hidden="true" />
+    <span className="dot-border-button-line horizontal top" aria-hidden="true" style={decorationStyle} />
+    <span className="dot-border-button-line vertical right" aria-hidden="true" style={decorationStyle} />
+    <span className="dot-border-button-line horizontal bottom" aria-hidden="true" style={decorationStyle} />
+    <span className="dot-border-button-line vertical left" aria-hidden="true" style={decorationStyle} />
+    <span className="dot-border-button-dot top left" aria-hidden="true" style={decorationStyle} />
+    <span className="dot-border-button-dot top right" aria-hidden="true" style={decorationStyle} />
+    <span className="dot-border-button-dot bottom right" aria-hidden="true" style={decorationStyle} />
+    <span className="dot-border-button-dot bottom left" aria-hidden="true" style={decorationStyle} />
     <button {...props} className={`dot-border-button focus-ring ${className}`}>{children}</button>
   </span>;
 }
