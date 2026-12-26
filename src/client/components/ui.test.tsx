@@ -17,6 +17,11 @@ describe('shared client UI', () => {
     expect(markup.match(/aria-hidden="true"/g)?.length).toBe(8);
   });
 
+  it('does not let decorative dots or lines intercept pointer input', () => {
+    const markup = renderToStaticMarkup(createElement(DotBorderButton, { children: 'Continue' }));
+    expect(markup.match(/aria-hidden="true" style="pointer-events:none"/g)?.length).toBe(8);
+  });
+
   it('associates helper text with its form field', () => {
     const markup = renderToStaticMarkup(createElement(Field, {
       label: 'Password',
