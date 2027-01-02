@@ -1,9 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import rehypeSanitize from 'rehype-sanitize';
-import { ArrowLeft, Check, FileText, Globe2, ImagePlus, LogOut, Menu, MessageSquare, Moon, Paperclip, Pencil, PhoneCall, Plus, Reply, Search, Send, Settings2, Shield, Sun, Trash2, UserMinus, UserPlus, Users, X } from 'lucide-react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { ArrowLeft, Check, Globe2, ImagePlus, LogOut, Menu, MessageSquare, Moon, Paperclip, Pencil, PhoneCall, Plus, Reply, Search, Send, Settings2, Shield, Sun, Trash2, UserMinus, UserPlus, Users, X } from 'lucide-react';
 import { api, apiUploadWithProgress, ApiFailure } from './api.js';
+import { decodeBase64UrlText, encodeBase64UrlText, localEncryptedFile } from './message-links.js';
 import { blockOutbox, createIdentity, decryptAttachment, deleteIdentity, encryptAttachment, exportIdentityBackup, fingerprint, importIdentityBackup, loadIdentity, loadOutbox, openMessageForUser, pinMemberKeys, removeOutbox, sameIdentity, saveIdentity, saveOutbox, sealMessage } from './e2ee.js';
 import type { LocalIdentity, QueuedMessage } from './e2ee.js';
 import { formatDate, getLocale, setLocale, t, type Locale, type TranslationKey } from './i18n.js';
@@ -23,10 +21,11 @@ const errorKeys: Record<string, TranslationKey> = {
   FILE_IN_USE:'fileInUse', GROUP_LIMIT:'groupLimit', MESSAGE_NOT_FOUND:'messageNotFound', MESSAGE_ID_CONFLICT:'messageIdConflict', NOT_FOUND:'userNotFound', INVALID_INPUT:'genericError', FORBIDDEN:'ownerOnly', OWNER_CANNOT_LEAVE:'ownerCannotLeave',
 };
 const pendingMediaKey = 'sparkchat.pending-media-cleanups';
-const localEncryptedFile = /^\/api\/media\/([a-f0-9]{32})(?:\?name=([^#]*))?#sc-e2ee=v1\.([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{16})(?:\.([A-Za-z0-9_-]+))?$/i;
 const availableReactions=['👍','❤️','😂','😮','😢','🎉'] as const;
-function encodeBase64UrlText(value:string):string{const bytes=new TextEncoder().encode(value);let binary='';for(const byte of bytes)binary+=String.fromCharCode(byte);return btoa(binary).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');}
-function decodeBase64UrlText(value:string):string{const padded=value.replaceAll('-','+').replaceAll('_','/')+'='.repeat((4-value.length%4)%4);const binary=atob(padded);const bytes=new Uint8Array(binary.length);for(let index=0;index<binary.length;index++)bytes[index]=binary.charCodeAt(index);return new TextDecoder('utf-8',{fatal:true}).decode(bytes);}
+const LazyMarkdownBody = lazy(() => import('./components/MessageMarkdown.js').then(({ MessageMarkdown }) => ({ default: MessageMarkdown })));
+function MarkdownBody(props: { body: string; locale: Locale; onDownload: (href: string) => void }) {
+  return <Suspense fallback={null}><LazyMarkdownBody {...props} /></Suspense>;
+}
 function safeFilename(value:string,fallback:string):string{return value.replace(/[\\/\u0000-\u001f<>]/g,'_').slice(0,180)||fallback;}
 function pendingMediaIds(): string[] {
   try {
@@ -51,22 +50,6 @@ function displayName(user: Pick<UserSummary, 'username'|'nickname'> | null | und
 function personTitle(person: UserSummary | null, locale: Locale) {
   return displayName(person, locale);
 }
-function markdownSource(body: string, locale: Locale): string {
-  return body.replace(/file<([^<>]*)>/g, (full, url: string) => {
-    let parsed: URL;
-    try { parsed = new URL(url, window.location.origin); } catch { return full; }
-    const local = /^\/api\/media\/[a-f0-9]{32}(?:\?name=[^?&#]*)?$/i.test(url) || localEncryptedFile.test(url);
-    if (!local && !['https:','http:'].includes(parsed.protocol)) return full;
-    let name = (local ? parsed.searchParams.get('name') || t('attachment',locale) : null) || parsed.pathname.split('/').filter(Boolean).at(-1) || parsed.hostname || 'file';
-    try { name = decodeURIComponent(name); } catch { /* Keep the encoded segment as a safe fallback. */ }
-    name = name.replaceAll('[', '').replaceAll(']', '').replaceAll('`', '').slice(0,70) || 'file';
-    const href = url.replace(/[<>]/g, '');
-    const encrypted=localEncryptedFile.exec(url);
-    if(encrypted?.[5])try{name=decodeBase64UrlText(encrypted[5]);}catch{/* Ignore invalid encrypted filename metadata. */}
-    const label=local?name:`${t('attachment',locale)}: ${name}`;
-    return `[${label.replace(/([\\()[\]])/g, '\\$1')}](<${href}>)`;
-  });
-}
 function messagePreview(body: string, locale: Locale): string {
   return body.replace(/file<([^<>]*)>/g,(full,url:string)=>{
     let parsed:URL;try{parsed=new URL(url,window.location.origin);}catch{return t('attachment',locale);}
@@ -76,15 +59,6 @@ function messagePreview(body: string, locale: Locale): string {
     try{name=decodeURIComponent(name);}catch{/* Keep the encoded segment. */}
     return `${t('attachment',locale)}: ${name.replace(/[\u0000-\u001f<>]/g,'').slice(0,48)||t('attachment',locale)}`;
   }).replace(/\s+/g,' ').trim().slice(0,80);
-}
-function MarkdownBody({ body, locale, onDownload }: { body: string; locale:Locale; onDownload:(href:string)=>void }) {
-  return <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeSanitize]} components={{
-    a: ({ href, children }) => {
-      const isEncryptedFile=Boolean(href&&localEncryptedFile.test(href));
-      const isLocalFile = Boolean(href && (/^\/api\/media\/[a-f0-9]{32}(?:\?name=[^?&#]*)?$/i.test(href)||isEncryptedFile));
-      return <a className={isLocalFile ? 'file-chip' : undefined} href={href} target={isLocalFile ? undefined : '_blank'} rel={isLocalFile ? undefined : 'noopener noreferrer'} onClick={isEncryptedFile&&href?(event)=>{event.preventDefault();onDownload(href);}:undefined}>{isLocalFile && <FileText size={14} />}{children}</a>;
-    },
-  }}>{markdownSource(body,locale)}</ReactMarkdown>;
 }
 function attachmentIdsInMessage(body:string):string[]{
   const ids=new Set<string>();
