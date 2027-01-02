@@ -794,8 +794,8 @@ describe('VoidID availability gate', () => {
 
   it('fails closed when the VoidNexus health endpoint redirects', async () => {
     const redirectingHealthFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      expect(init?.redirect).toBe('error');
-      if (String(input) === VOIDID_HEALTH_URL) throw new TypeError('redirect refused');
+      expect(init?.redirect).toBe('manual');
+      if (String(input) === VOIDID_HEALTH_URL) return Response.redirect('https://attacker.example/health', 302);
       return new Response(JSON.stringify(discovery), { status: 200 });
     });
     vi.stubGlobal('fetch', redirectingHealthFetch);
@@ -808,7 +808,7 @@ describe('VoidID availability gate', () => {
 
   it('starts the authorization-code PKCE flow with state-bound HttpOnly cookies', async () => {
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      expect(init?.redirect).toBe('error');
+      expect(init?.redirect).toBe('manual');
       return new Response(JSON.stringify(discovery), { status: 200 });
     });
     vi.stubGlobal('fetch', fetchMock);
@@ -945,7 +945,7 @@ describe('explicit VoidID binding', () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       outboundOptions.set(url, init);
-      if (url === redirectingEndpoint && init?.redirect === 'error') throw new TypeError('redirect refused');
+      if (url === redirectingEndpoint) return Response.redirect('https://attacker.example/redirect-target', 302);
       if (url === `${VOIDID_ISSUER}/.well-known/openid-configuration`) return new Response(JSON.stringify(discovery), { status: 200 });
       if (url === discovery.token_endpoint) { tokenRequest = init; return new Response(JSON.stringify({ id_token: idToken, access_token: 'test-access-token', token_type: 'Bearer' }), { status: 200 }); }
       if (url === discovery.jwks_uri) return new Response(JSON.stringify({ keys: [jwk] }), { status: 200 });
@@ -969,7 +969,7 @@ describe('explicit VoidID binding', () => {
       expect(tokenBody).not.toContain('client_id');
       expect(tokenBody).not.toContain('client_secret');
       for (const endpoint of [`${VOIDID_ISSUER}/.well-known/openid-configuration`, discovery.token_endpoint, discovery.jwks_uri, discovery.userinfo_endpoint]) {
-        expect(outboundOptions.get(endpoint)?.redirect).toBe('error');
+        expect(outboundOptions.get(endpoint)?.redirect).toBe('manual');
       }
       expect(response.status).toBe(303);
       const destination = new URL(response.headers.get('location') || '/', origin);

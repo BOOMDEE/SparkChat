@@ -162,7 +162,7 @@ async function oidcAvailability(ctx: Ctx): Promise<Response> {
   if (!oidcConfigured(ctx.env)) return security(reply({ available: false }));
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 4000);
-  const timedFetch: typeof fetch = (input, init = {}) => fetch(input, { ...init, signal: controller.signal, redirect: 'error' });
+  const timedFetch: typeof fetch = (input, init = {}) => fetch(input, { ...init, signal: controller.signal, redirect: 'manual' });
   try {
     const [discovery, healthResponse] = await Promise.all([
       fetchDiscovery(VOIDID_ISSUER, timedFetch),
@@ -243,13 +243,13 @@ async function callbackOidc(ctx: Ctx): Promise<Response> {
         authorization: basicAuth(ctx.env.VOIDID_CLIENT_ID, ctx.env.VOIDID_CLIENT_SECRET),
       },
       body: new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri: ctx.env.VOIDID_REDIRECT_URI, code_verifier: verifier }),
-      redirect: 'error',
+      redirect: 'manual',
     });
     if (!tokenResponse.ok) throw new Error('OIDC_TOKEN_FAILED');
     const tokens = await tokenResponse.json() as { id_token?: string; access_token?: string; token_type?: string };
     if (!tokens.id_token || !tokens.access_token) throw new Error('OIDC_TOKEN_INVALID');
 
-    const jwksResponse = await fetch(discovery.jwks_uri, { headers: { accept: 'application/json' }, redirect: 'error' });
+    const jwksResponse = await fetch(discovery.jwks_uri, { headers: { accept: 'application/json' }, redirect: 'manual' });
     if (!jwksResponse.ok) throw new Error('OIDC_JWKS_FAILED');
     const jwks = await jwksResponse.json() as { keys?: (JsonWebKey & { kid?: string })[] };
     const keyMap: Record<string, JsonWebKey> = {};
@@ -259,7 +259,7 @@ async function callbackOidc(ctx: Ctx): Promise<Response> {
     if (discovery.userinfo_endpoint) {
       const userinfo = await fetch(discovery.userinfo_endpoint, {
         headers: { authorization: `${tokens.token_type || 'Bearer'} ${tokens.access_token}`, accept: 'application/json' },
-        redirect: 'error',
+        redirect: 'manual',
       });
       if (!userinfo.ok) throw new Error('OIDC_USERINFO_FAILED');
       const userinfoBody = await userinfo.json() as { sub?: string };

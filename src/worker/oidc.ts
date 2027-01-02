@@ -44,7 +44,7 @@ export async function fetchDiscovery(issuer = VOIDID_ISSUER, fetcher: typeof fet
   const response = await fetcher(`${issuer}/.well-known/openid-configuration`, {
     headers: { accept: 'application/json' },
     cache: 'no-store',
-    redirect: 'error',
+    redirect: 'manual',
   });
   if (!response.ok) throw new Error('OIDC_DISCOVERY_FAILED');
   const discovery = await response.json() as Partial<Discovery>;

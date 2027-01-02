@@ -43,7 +43,7 @@ describe('OIDC helpers', () => {
 
   it('requests discovery with redirects disabled and rejects a redirect response', async () => {
     const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      expect(init?.redirect).toBe('error');
+      expect(init?.redirect).toBe('manual');
       return Response.redirect('https://attacker.example/discovery', 302);
     });
     await expect(fetchDiscovery('https://issuer.example.test', fetcher)).rejects.toThrow('OIDC_DISCOVERY_FAILED');
