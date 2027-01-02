@@ -802,8 +802,8 @@ describe('explicit VoidID binding', () => {
     return token;
   }
   it('does not auto-link an unbound OIDC subject by email and keeps the existing SparkChat session pending explicit binding', async () => {
-    const clientId = 'sparkchat-test-client';
-    const clientSecret = 'test-only-secret';
+    const clientId = 'spark chat:客户';
+    const clientSecret = 'sëcret&+=:密码';
     const oidcEnv = new Proxy(runtimeEnv, {
       get(target, property, receiver) {
         if (property === 'VOIDID_CLIENT_ID') return clientId;
@@ -845,10 +845,11 @@ describe('explicit VoidID binding', () => {
       userinfo_endpoint: `${VOIDID_ISSUER}/oauth2/userinfo`,
       jwks_uri: `${VOIDID_ISSUER}/jwks`,
     };
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    let tokenRequest: RequestInit | undefined;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === `${VOIDID_ISSUER}/.well-known/openid-configuration`) return new Response(JSON.stringify(discovery), { status: 200 });
-      if (url === discovery.token_endpoint) return new Response(JSON.stringify({ id_token: idToken, access_token: 'test-access-token', token_type: 'Bearer' }), { status: 200 });
+      if (url === discovery.token_endpoint) { tokenRequest = init; return new Response(JSON.stringify({ id_token: idToken, access_token: 'test-access-token', token_type: 'Bearer' }), { status: 200 }); }
       if (url === discovery.jwks_uri) return new Response(JSON.stringify({ keys: [jwk] }), { status: 200 });
       if (url === discovery.userinfo_endpoint) return new Response(JSON.stringify({ sub: subject, email: 'shared@example.test' }), { status: 200 });
       return new Response('unexpected URL', { status: 404 });
@@ -858,6 +859,17 @@ describe('explicit VoidID binding', () => {
       const browser = new Client(oidcEnv);
       browser.cookie = `${registered.cookie}; ${OIDC_STATE_COOKIE}=${state}; ${OIDC_NONCE_COOKIE}=${nonce}; ${OIDC_VERIFIER_COOKIE}=test-verifier`;
       const response = await browser.get(`/api/auth/voidid/callback?state=${state}&code=test-code`);
+      expect(tokenRequest?.method).toBe('POST');
+      const tokenHeaders = new Headers(tokenRequest?.headers);
+      const encoded = (value: string) => new URLSearchParams([['value', value]]).toString().slice('value='.length);
+      let binary = '';
+      for (const byte of new TextEncoder().encode(`${encoded(clientId)}:${encoded(clientSecret)}`)) binary += String.fromCharCode(byte);
+      expect(tokenHeaders.get('authorization')).toBe(`Basic ${btoa(binary)}`);
+      const tokenBody = String(tokenRequest?.body);
+      expect(tokenBody).toContain('grant_type=authorization_code');
+      expect(tokenBody).toContain('code_verifier=test-verifier');
+      expect(tokenBody).not.toContain('client_id');
+      expect(tokenBody).not.toContain('client_secret');
       expect(response.status).toBe(303);
       const destination = new URL(response.headers.get('location') || '/', origin);
       expect(destination.searchParams.get('auth_bind')).toBe('1');
